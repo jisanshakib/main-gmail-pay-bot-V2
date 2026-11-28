@@ -158,10 +158,18 @@ app.include_router(admin.router)
 app.include_router(owner.router)
 
 
-@app.get("/health")
+@app.api_route("/", methods=["GET", "HEAD"])
+@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/ping", methods=["GET", "HEAD"])
 async def health_check():
-    """Health check endpoint for Render & desktop app connection verification."""
-    db_status = "ok"
+    """Lightweight, non-blocking health/ping endpoint for Render, Cron-job.org, and UptimeRobot.
+    Does not touch the database pool or block the Telegram bot event loop."""
+    return {"status": "ok"}
+
+
+@app.get("/health/db")
+def health_check_db():
+    """Optional explicit database connectivity check (runs in FastAPI threadpool)."""
     try:
         db = _get_core_db()
         try:
@@ -174,7 +182,7 @@ async def health_check():
             status_code=503,
             content={"status": "error", "database": str(exc), "bot": _tg_mode},
         )
-    return {"status": "ok", "database": db_status, "bot": _tg_mode}
+    return {"status": "ok", "database": "ok", "bot": _tg_mode}
 
 
 @app.post("/webhook")

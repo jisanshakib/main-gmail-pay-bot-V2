@@ -113,7 +113,9 @@ async def run_webhook() -> None:
         await dp.feed_update(bot=bot, update=update)
         return web.Response(text="ok")
 
+    app.router.add_get("/", health)
     app.router.add_get("/health", health)
+    app.router.add_get("/ping", health)
     app.router.add_post("/webhook", webhook_handler)
 
     async def on_startup_app(_app: web.Application) -> None:
