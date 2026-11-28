@@ -17,6 +17,7 @@ class UserRegister(BaseModel):
 class UserResponse(BaseModel):
     telegram_id: int
     username: Optional[str] = None
+    language: Optional[str] = None
     main_balance: float = 0.0
     pending_balance: float = 0.0
     total_completed_gmails: int = 0
@@ -24,6 +25,10 @@ class UserResponse(BaseModel):
     is_banned: bool = False
     block_until: Optional[str] = None
     created_at: Optional[str] = None
+
+
+class UserLanguageUpdate(BaseModel):
+    language: str  # "en" or "bn"
 
 
 class UserBanAction(BaseModel):

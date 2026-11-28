@@ -17,6 +17,7 @@ from ..models import (
     BalanceResponse,
     MessageResponse,
     SubmissionCreate,
+    UserLanguageUpdate,
     UserRegister,
     UserResponse,
     WithdrawalRequest,
@@ -100,7 +101,8 @@ def _generate_gmail_credentials(gmail_db) -> tuple[str, str, str, str]:
 
 @router.post("/register-user", response_model=UserResponse)
 def register_user(user: UserRegister, db=Depends(get_core_db)):
-    """Register a new user or update username on /start."""
+    """Register a new user or update username on /start without overwriting language."""
+    ensure_gmail_schema(db)
     now = datetime.now(timezone.utc).isoformat()
     db.execute(
         """
@@ -112,7 +114,7 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
     )
     db.commit()
     row = db.execute(
-        "SELECT telegram_id, username, main_balance, pending_balance, "
+        "SELECT telegram_id, username, language, main_balance, pending_balance, "
         "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
         "FROM users WHERE telegram_id = ?",
         [user.telegram_id],
@@ -120,13 +122,61 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
     return UserResponse(
         telegram_id=int(row[0]),
         username=row[1],
-        main_balance=_safe_float(row[2]),
-        pending_balance=_safe_float(row[3]),
-        total_completed_gmails=int(row[4] or 0),
-        total_strikes=int(row[5] or 0),
-        is_banned=bool(row[6]),
-        block_until=row[7],
-        created_at=row[8],
+        language=row[2],
+        main_balance=_safe_float(row[3]),
+        pending_balance=_safe_float(row[4]),
+        total_completed_gmails=int(row[5] or 0),
+        total_strikes=int(row[6] or 0),
+        is_banned=bool(row[7]),
+        block_until=row[8],
+        created_at=row[9],
+    )
+
+
+@router.get("/user-language/{telegram_id}")
+def get_user_language(telegram_id: int, db=Depends(get_core_db)):
+    """Fetch a specific user's preferred language ('en', 'bn', or None if not set yet)."""
+    ensure_gmail_schema(db)
+    row = db.execute("SELECT language FROM users WHERE telegram_id = ?", [telegram_id]).fetchone()
+    return {"telegram_id": telegram_id, "language": row[0] if row else None}
+
+
+@router.post("/user-language/{telegram_id}", response_model=UserResponse)
+def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get_core_db)):
+    """Persist language ('en' or 'bn') strictly for this single user."""
+    ensure_gmail_schema(db)
+    lang = (body.language or "").strip().lower()
+    if lang not in ("en", "bn"):
+        raise HTTPException(status_code=400, detail="language must be 'en' or 'bn'")
+
+    now = datetime.now(timezone.utc).isoformat()
+    db.execute(
+        """
+        INSERT INTO users (telegram_id, language, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(telegram_id) DO UPDATE SET language = excluded.language
+        """,
+        [telegram_id, lang, now],
+    )
+    db.commit()
+
+    row = db.execute(
+        "SELECT telegram_id, username, language, main_balance, pending_balance, "
+        "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
+        "FROM users WHERE telegram_id = ?",
+        [telegram_id],
+    ).fetchone()
+    return UserResponse(
+        telegram_id=int(row[0]),
+        username=row[1],
+        language=row[2],
+        main_balance=_safe_float(row[3]),
+        pending_balance=_safe_float(row[4]),
+        total_completed_gmails=int(row[5] or 0),
+        total_strikes=int(row[6] or 0),
+        is_banned=bool(row[7]),
+        block_until=row[8],
+        created_at=row[9],
     )
 
 
@@ -328,9 +378,10 @@ def get_balance(telegram_id: int, db=Depends(get_core_db)):
 
 @router.get("/user-info/{telegram_id}", response_model=UserResponse)
 def get_user_info(telegram_id: int, db=Depends(get_core_db)):
-    """Get full user profile + stats."""
+    """Get full user profile + stats + preferred language."""
+    ensure_gmail_schema(db)
     row = db.execute(
-        "SELECT telegram_id, username, main_balance, pending_balance, "
+        "SELECT telegram_id, username, language, main_balance, pending_balance, "
         "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
         "FROM users WHERE telegram_id = ?",
         [telegram_id],
@@ -340,11 +391,12 @@ def get_user_info(telegram_id: int, db=Depends(get_core_db)):
     return UserResponse(
         telegram_id=int(row[0]),
         username=row[1],
-        main_balance=_safe_float(row[2], 0.0),
-        pending_balance=_safe_float(row[3], 0.0),
-        total_completed_gmails=int(row[4] or 0),
-        total_strikes=int(row[5] or 0),
-        is_banned=bool(row[6]),
-        block_until=row[7],
-        created_at=row[8],
+        language=row[2],
+        main_balance=_safe_float(row[3], 0.0),
+        pending_balance=_safe_float(row[4], 0.0),
+        total_completed_gmails=int(row[5] or 0),
+        total_strikes=int(row[6] or 0),
+        is_banned=bool(row[7]),
+        block_until=row[8],
+        created_at=row[9],
     )

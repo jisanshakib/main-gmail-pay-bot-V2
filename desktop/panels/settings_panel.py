@@ -23,10 +23,11 @@ BRANDING_SCHEMA = {
 }
 
 FINANCE_SCHEMA = {
-    "normal_rate":    ("Normal Task Rate ($)", "number"),
-    "two_fa_rate":    ("2FA Task Rate ($)", "number"),
-    "ref_bonus":      ("Referral Bonus ($)", "number"),
-    "min_withdrawal": ("Min Withdrawal ($)", "number"),
+    "normal_rate":     ("Normal Task Rate ($)", "number"),
+    "two_fa_rate":     ("2FA Task Rate ($)", "number"),
+    "ref_bonus":       ("Referral Bonus ($)", "number"),
+    "min_withdrawal":  ("Min Withdrawal ($)", "number"),
+    "usd_to_bdt_rate": ("USD to BDT Rate (৳ / $1)", "bdt_rate"),
 }
 
 SETTINGS_SCHEMA = {**BRANDING_SCHEMA, **FINANCE_SCHEMA}
@@ -159,6 +160,18 @@ class SettingsPanel(QWidget):
                 self._widgets[key] = field
                 form.addRow(lbl, field)
 
+            elif wtype == "bdt_rate":
+                field = QDoubleSpinBox()
+                field.setRange(1.0, 100000.0)
+                field.setDecimals(2)
+                field.setPrefix("৳ ")
+                field.setValue(125.0)
+                field.setToolTip("Bangla Taka (৳) rate per $1 USD shown in the bot wallet & withdrawals")
+                field.setMinimumSize(180, 34)
+                field.setMaximumWidth(240)
+                self._widgets[key] = field
+                form.addRow(lbl, field)
+
         card_layout.addLayout(form)
         return card
 
@@ -201,6 +214,12 @@ class SettingsPanel(QWidget):
                     widget.setValue(float(value))
                 except (ValueError, TypeError):
                     widget.setValue(0.0)
+            elif wtype == "bdt_rate":
+                try:
+                    val_f = float(value)
+                    widget.setValue(val_f if val_f > 0 else 125.0)
+                except (ValueError, TypeError):
+                    widget.setValue(125.0)
 
         self._original = self._get_current_values()
 
@@ -212,7 +231,7 @@ class SettingsPanel(QWidget):
                 result[key] = widget.text().strip()
             elif wtype == "textarea":
                 result[key] = widget.toPlainText().strip()
-            elif wtype == "number":
+            elif wtype in ("number", "bdt_rate"):
                 result[key] = f"{widget.value():.2f}"
         return result
 

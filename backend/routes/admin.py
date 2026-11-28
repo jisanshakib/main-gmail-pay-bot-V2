@@ -623,7 +623,7 @@ def update_admin_settings(
     db=Depends(get_core_db),
 ):
     """Update bot_settings key-value pairs (accessible to all admins and owners)."""
-    numeric_non_negative = {"min_withdrawal", "normal_rate", "two_fa_rate", "ref_bonus"}
+    numeric_non_negative = {"min_withdrawal", "normal_rate", "two_fa_rate", "ref_bonus", "usd_to_bdt_rate"}
     for setting in update.settings:
         key = (setting.key_name or "").strip()
         val = "" if setting.key_value is None else str(setting.key_value).strip()
@@ -632,6 +632,8 @@ def update_admin_settings(
         if key in numeric_non_negative:
             try:
                 num = float(val)
+                if key == "usd_to_bdt_rate" and num <= 0:
+                    raise HTTPException(status_code=400, detail="usd_to_bdt_rate must be greater than 0")
                 if num < 0:
                     raise HTTPException(status_code=400, detail=f"{key} cannot be negative")
                 val = f"{num:.2f}"

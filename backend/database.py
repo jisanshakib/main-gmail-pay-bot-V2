@@ -271,6 +271,7 @@ POSTGRES_SCHEMA = [
     CREATE TABLE IF NOT EXISTS users (
         telegram_id            BIGINT PRIMARY KEY,
         username               TEXT,
+        language               TEXT,
         main_balance           DOUBLE PRECISION DEFAULT 0.0,
         pending_balance        DOUBLE PRECISION DEFAULT 0.0,
         total_completed_gmails INTEGER DEFAULT 0,
@@ -349,6 +350,7 @@ SQLITE_SCHEMA = [
     CREATE TABLE IF NOT EXISTS users (
         telegram_id            INTEGER PRIMARY KEY,
         username               TEXT,
+        language               TEXT,
         main_balance           REAL DEFAULT 0.0,
         pending_balance        REAL DEFAULT 0.0,
         total_completed_gmails INTEGER DEFAULT 0,
@@ -427,6 +429,7 @@ DEFAULT_SETTINGS = {
     "two_fa_rate": "0.50",
     "ref_bonus": "0.10",
     "min_withdrawal": "5.00",
+    "usd_to_bdt_rate": "125.00",
 }
 
 
@@ -454,6 +457,9 @@ def ensure_gmail_schema(db: DBConnection, force: bool = False) -> None:
     for stmt in stmts:
         db.execute(stmt)
 
+    _ensure_columns(db, "users", {
+        "language": "TEXT",
+    })
     _ensure_columns(db, "submissions", {
         "recovery_email": "TEXT",
         "exported": "INTEGER DEFAULT 0",

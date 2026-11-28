@@ -94,6 +94,18 @@ class APIClient:
         """Get user profile + stats."""
         return await self._request("GET", f"/api/bot/user-info/{telegram_id}")
 
+    async def get_user_language(self, telegram_id: int) -> dict:
+        """Get a user's saved language preference ('en', 'bn', or None)."""
+        return await self._request("GET", f"/api/bot/user-language/{telegram_id}")
+
+    async def set_user_language(self, telegram_id: int, language: str) -> dict:
+        """Save a user's language preference ('en' or 'bn') strictly for this user."""
+        return await self._request(
+            "POST",
+            f"/api/bot/user-language/{telegram_id}",
+            json={"language": language},
+        )
+
     async def get_balance(self, telegram_id: int) -> dict:
         """Get user balances (main_balance, pending_balance)."""
         return await self._request("GET", f"/api/bot/balance/{telegram_id}")

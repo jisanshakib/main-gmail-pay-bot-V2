@@ -1,0 +1,138 @@
+"""
+Per-user internationalization (English & Bangla) and USD-to-BDT formatting helpers.
+Language preference is strictly scoped per Telegram user (stored in Supabase users.language)
+so changing one user's language NEVER affects any other user.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Optional
+
+from bot.api_client import api
+
+DEFAULT_USD_TO_BDT_RATE = 125.0
+
+# Strictly per-user in-memory cache: telegram_id -> "en" | "bn"
+_user_lang_cache: Dict[int, str] = {}
+
+
+def normalize_lang(lang: Optional[str]) -> Optional[str]:
+    if not lang:
+        return None
+    val = str(lang).strip().lower()
+    return val if val in ("en", "bn") else None
+
+
+def cache_user_lang(telegram_id: int, lang: Optional[str]) -> Optional[str]:
+    norm = normalize_lang(lang)
+    if norm:
+        _user_lang_cache[telegram_id] = norm
+    return norm
+
+
+def get_cached_lang(telegram_id: int) -> Optional[str]:
+    return _user_lang_cache.get(telegram_id)
+
+
+async def get_user_lang_raw(telegram_id: int) -> Optional[str]:
+    """Return user's chosen language ('en' or 'bn'), or None if they have not chosen yet."""
+    cached = _user_lang_cache.get(telegram_id)
+    if cached:
+        return cached
+    try:
+        res = await api.get_user_language(telegram_id)
+        norm = normalize_lang(res.get("language") if isinstance(res, dict) else None)
+        if norm:
+            _user_lang_cache[telegram_id] = norm
+        return norm
+    except Exception:
+        return None
+
+
+async def get_user_lang(telegram_id: int) -> str:
+    """Return user's active language ('en' or 'bn'), defaulting to 'en' if unset."""
+    return (await get_user_lang_raw(telegram_id)) or "en"
+
+
+async def set_user_lang(telegram_id: int, lang: str) -> str:
+    """Persist language strictly for *telegram_id* in backend DB and update local cache."""
+    norm = normalize_lang(lang) or "en"
+    await api.set_user_language(telegram_id, norm)
+    _user_lang_cache[telegram_id] = norm
+    return norm
+
+
+# ── USD / BDT formatting helpers ─────────────────────────────────────────────
+
+def parse_bdt_rate(settings_dict: dict | None, default: float = DEFAULT_USD_TO_BDT_RATE) -> float:
+    if not isinstance(settings_dict, dict):
+        return default
+    raw = settings_dict.get("usd_to_bdt_rate")
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _fmt_taka_number(amount: float) -> str:
+    """Format Taka cleanly: whole numbers as ৳250, fractional as ৳250.50."""
+    rounded = round(float(amount), 2)
+    if abs(rounded - round(rounded)) < 0.005:
+        return f"৳{int(round(rounded)):,}"
+    return f"৳{rounded:,.2f}"
+
+
+def format_rate(rate: float) -> str:
+    return _fmt_taka_number(rate)
+
+
+def format_bdt(usd_amount: float, rate: float) -> str:
+    return _fmt_taka_number(float(usd_amount) * float(rate))
+
+
+def format_usd(usd_amount: float | int | None) -> str:
+    val = 0.0 if usd_amount is None else float(usd_amount)
+    return f"${val:,.2f}"
+
+
+def format_usd_bdt(usd_amount: float | int | None, rate: float) -> str:
+    val = 0.0 if usd_amount is None else float(usd_amount)
+    return f"${val:,.2f} ({format_bdt(val, rate)})"
+
+
+# ── Localized Reply Keyboard Labels & Matching Sets ──────────────────────────
+
+MENU_LABELS = {
+    "en": {
+        "get_task": "📋 Get Task",
+        "balance":  "💰 Balance",
+        "withdraw": "📤 Withdraw",
+        "profile":  "👤 Profile",
+        "channel":  "📢 Channel",
+        "help":     "ℹ️ Help",
+        "settings": "⚙️ Settings",
+    },
+    "bn": {
+        "get_task": "📋 কাজ নিন",
+        "balance":  "💰 ব্যালেন্স",
+        "withdraw": "📤 উত্তোলন",
+        "profile":  "👤 প্রোফাইল",
+        "channel":  "📢 চ্যানেল",
+        "help":     "ℹ️ সাহায্য",
+        "settings": "⚙️ সেটিংস",
+    },
+}
+
+BTN_GET_TASK = {MENU_LABELS["en"]["get_task"], MENU_LABELS["bn"]["get_task"]}
+BTN_BALANCE  = {MENU_LABELS["en"]["balance"],  MENU_LABELS["bn"]["balance"]}
+BTN_WITHDRAW = {MENU_LABELS["en"]["withdraw"], MENU_LABELS["bn"]["withdraw"]}
+BTN_PROFILE  = {MENU_LABELS["en"]["profile"],  MENU_LABELS["bn"]["profile"]}
+BTN_CHANNEL  = {MENU_LABELS["en"]["channel"],  MENU_LABELS["bn"]["channel"]}
+BTN_HELP     = {MENU_LABELS["en"]["help"],     MENU_LABELS["bn"]["help"]}
+BTN_SETTINGS = {MENU_LABELS["en"]["settings"], MENU_LABELS["bn"]["settings"]}
+
+
+def tr(lang: str, en_text: str, bn_text: str) -> str:
+    """Return Bangla text when lang == 'bn', otherwise English."""
+    return bn_text if lang == "bn" else en_text
