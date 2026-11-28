@@ -24,10 +24,11 @@ A Gmail account task management system with an embedded Aiogram 3 Telegram bot, 
    - Zero local file storage (100% safe for Render's ephemeral filesystem).
    - Automatic schema creation and migrations on startup.
 2. **Supabase PostgreSQL (`DATABASE_URL`)**:
-   - Stores all persistent data: users, admins/roles, bot settings (including `min_withdrawal`), withdrawals, persistent recovery Gmail addresses (`recovery_emails`), and submissions.
+   - Stores all persistent data: users, admins/roles, bot settings (including `min_withdrawal`, `usd_to_bdt_rate`, and `strike_limit`), withdrawals, persistent recovery Gmail addresses (`recovery_emails`), and submissions.
    - Automatically enables `sslmode=require` and TCP keepalives for Supabase pooler connections.
-3. **Desktop Admin Panel (`desktop-app/` & `desktop/`)**:
-   - PyQt6 dark-theme admin panel with unified Admin & Owner permissions, persistent Recovery Emails management, Minimum Withdrawal limit control, one-click clipboard copy, and Render `/health` connection testing.
+3. **Standalone Desktop Admin Panel (`..\desktop-app\`)**:
+   - Kept completely separate at the top level (`C:\New folder\New folder\desktop-app`) outside `gmail-bot-system/`.
+   - PyQt6 Binance-themed admin panel (Dark & Light mode) with unified Admin & Owner permissions, persistent Recovery Emails management, Minimum Withdrawal & USD-to-BDT controls, 5-strike auto-ban visibility, one-click clipboard copy, and Render `/health` connection testing.
 
 ## Deploying on Render + Supabase
 

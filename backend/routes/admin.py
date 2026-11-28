@@ -42,6 +42,30 @@ from ..notifier import (
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
+DEFAULT_STRIKE_LIMIT = 5
+
+
+def _get_strike_limit(conn) -> int:
+    """Read configurable consecutive-strike auto-ban limit from bot_settings (default 5)."""
+    try:
+        row = conn.execute("SELECT key_value FROM bot_settings WHERE key_name = 'strike_limit'").fetchone()
+        if row and row[0] is not None and str(row[0]).strip() != "":
+            val = int(float(str(row[0]).strip()))
+            if val >= 1:
+                return val
+    except Exception:
+        pass
+    return DEFAULT_STRIKE_LIMIT
+
+
+def _invalidate_bot_ban_cache(telegram_id: int) -> None:
+    """Clear embedded Telegram bot's cached ban status immediately when ban state changes."""
+    try:
+        from bot.middleware import invalidate_ban_cache
+        invalidate_ban_cache(telegram_id)
+    except Exception:
+        pass
+
 
 def _safe_int(val, default: int = 0) -> int:
     try:
@@ -211,7 +235,8 @@ def approve_submission(
         """UPDATE users SET
             main_balance = COALESCE(main_balance, 0) + ?,
             pending_balance = CASE WHEN COALESCE(pending_balance, 0) >= ? THEN COALESCE(pending_balance, 0) - ? ELSE 0 END,
-            total_completed_gmails = COALESCE(total_completed_gmails, 0) + 1
+            total_completed_gmails = COALESCE(total_completed_gmails, 0) + 1,
+            total_strikes = 0
         WHERE telegram_id = ?""",
         [rate, rate, rate, tg_id],
     )
@@ -241,7 +266,7 @@ def reject_submission(
     core=Depends(get_core_db),
     gmail=Depends(get_gmail_db),
 ):
-    """Reject a submission: deduct pending, increment strikes, check 3-strike rule, and notify user in Telegram."""
+    """Reject a submission: deduct pending, increment consecutive strikes, auto-ban at strike_limit (default 5), and notify user."""
     row = gmail.execute(
         "SELECT id, telegram_id, submission_type, email, status FROM submissions WHERE id = ?",
         [submission_id],
@@ -256,6 +281,7 @@ def reject_submission(
     rate_key = "normal_rate" if sub_type_str == "normal" else "two_fa_rate"
     rate_row = core.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [rate_key]).fetchone()
     rate = _safe_float(rate_row[0] if rate_row else None, 0.0)
+    strike_limit = _get_strike_limit(core)
 
     gmail.execute("UPDATE submissions SET status = 'rejected' WHERE id = ?", [submission_id])
     gmail.commit()
@@ -272,11 +298,14 @@ def reject_submission(
 
     strikes_row = core.execute("SELECT total_strikes FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
     new_strikes = _safe_int(strikes_row[0], 0) if strikes_row else 0
-    is_blocked = new_strikes > 0 and new_strikes % 3 == 0
-    if is_blocked:
-        block_until = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
-        core.execute("UPDATE users SET block_until = ? WHERE telegram_id = ?", [block_until, tg_id])
+    auto_banned = new_strikes >= strike_limit
+    if auto_banned:
+        core.execute(
+            "UPDATE users SET is_banned = 1, block_until = NULL WHERE telegram_id = ?",
+            [tg_id],
+        )
         core.commit()
+        _invalidate_bot_ban_cache(tg_id)
 
     reason = action.reason if action else None
     background_tasks.add_task(
@@ -286,10 +315,20 @@ def reject_submission(
         sub_type_str,
         _safe_str(sub_email),
         new_strikes,
-        is_blocked,
+        auto_banned,
         reason,
+        strike_limit,
     )
-    return MessageResponse(message=f"Submission {submission_id} rejected. User strikes: {new_strikes}")
+    if auto_banned:
+        return MessageResponse(
+            message=(
+                f"Submission {submission_id} rejected. "
+                f"User reached {new_strikes}/{strike_limit} consecutive strikes and has been auto-banned."
+            )
+        )
+    return MessageResponse(
+        message=f"Submission {submission_id} rejected. User strikes: {new_strikes}/{strike_limit}"
+    )
 
 
 # ── Withdrawals ──────────────────────────────────────────────────────────────
@@ -436,10 +475,17 @@ def ban_user(
     row = db.execute("SELECT telegram_id FROM users WHERE telegram_id = ?", [telegram_id]).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
-    db.execute("UPDATE users SET is_banned = ? WHERE telegram_id = ?", [1 if action.ban else 0, telegram_id])
+    if action.ban:
+        db.execute("UPDATE users SET is_banned = 1 WHERE telegram_id = ?", [telegram_id])
+    else:
+        db.execute(
+            "UPDATE users SET is_banned = 0, total_strikes = 0, block_until = NULL WHERE telegram_id = ?",
+            [telegram_id],
+        )
     db.commit()
+    _invalidate_bot_ban_cache(telegram_id)
     background_tasks.add_task(notify_ban_status, telegram_id, action.ban, action.reason)
-    return MessageResponse(message=f"User {telegram_id} {'banned' if action.ban else 'unbanned'}")
+    return MessageResponse(message=f"User {telegram_id} {'banned' if action.ban else 'unbanned (strikes reset)'}")
 
 
 # ── Persistent Recovery Emails ───────────────────────────────────────────────
@@ -629,7 +675,15 @@ def update_admin_settings(
         val = "" if setting.key_value is None else str(setting.key_value).strip()
         if not key:
             continue
-        if key in numeric_non_negative:
+        if key == "strike_limit":
+            try:
+                num_i = int(float(val))
+                if num_i < 1:
+                    raise HTTPException(status_code=400, detail="strike_limit must be at least 1")
+                val = str(num_i)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="strike_limit must be a valid integer")
+        elif key in numeric_non_negative:
             try:
                 num = float(val)
                 if key == "usd_to_bdt_rate" and num <= 0:

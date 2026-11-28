@@ -28,7 +28,15 @@ def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_cur
         val = "" if setting.key_value is None else str(setting.key_value).strip()
         if not key:
             continue
-        if key in numeric_non_negative:
+        if key == "strike_limit":
+            try:
+                num_i = int(float(val))
+                if num_i < 1:
+                    raise HTTPException(status_code=400, detail="strike_limit must be at least 1")
+                val = str(num_i)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="strike_limit must be a valid integer")
+        elif key in numeric_non_negative:
             try:
                 num = float(val)
                 if key == "usd_to_bdt_rate" and num <= 0:

@@ -196,35 +196,46 @@ async def btn_settings(message: Message) -> None:
 async def cmd_help(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = await get_user_lang(tg_id)
+    strike_limit = 5
+    try:
+        s = await api.get_settings()
+        raw_limit = s.get("strike_limit") if isinstance(s, dict) else None
+        if raw_limit not in (None, ""):
+            parsed = int(float(raw_limit))
+            if parsed >= 1:
+                strike_limit = parsed
+    except Exception:
+        pass
+
     text = tr(
         lang,
         "<b>ℹ️ How to use this bot</b>\n\n"
         "1️⃣ <b>Get Task</b> — receive generated credentials & a recovery email\n"
         "2️⃣ Create the Gmail account using that recovery email\n"
         "3️⃣ <b>Submit</b> the completed account (Normal or 2FA)\n"
-        "4️⃣ Wait for admin approval\n"
-        "5️⃣ <b>Withdraw</b> your earnings!\n\n"
+        "4️⃣ Create unlimited more Gmails anytime — even while earlier submissions are pending!\n"
+        "5️⃣ <b>Withdraw</b> your earnings once approved!\n\n"
         "📋 <b>Commands</b>\n"
         "/start — Main menu\n"
         "/settings — Change language (English / বাংলা)\n"
         "/help — This help message\n\n"
         "⚠️ <b>Rules</b>\n"
         "• Submit valid accounts only\n"
-        "• 3 strikes = 24-hour block\n"
+        f"• {strike_limit} consecutive strikes = automatic account ban\n"
         "• Fraudulent activity = permanent ban",
         "<b>ℹ️ এই বটটি যেভাবে ব্যবহার করবেন</b>\n\n"
         "1️⃣ <b>কাজ নিন</b> — দেওয়া জিমেইল তথ্য ও রিকভারি ইমেইল নিন\n"
         "2️⃣ ওই রিকভারি ইমেইল ব্যবহার করে নতুন জিমেইল অ্যাকাউন্ট তৈরি করুন\n"
         "3️⃣ অ্যাকাউন্টটি <b>সাবমিট</b> করুন (নরমাল বা 2FA)\n"
-        "4️⃣ অ্যাডমিন অনুমোদনের জন্য অপেক্ষা করুন\n"
-        "5️⃣ আপনার আয় <b>উত্তোলন</b> করুন!\n\n"
+        "4️⃣ আগের সাবমিশন পেন্ডিং থাকলেও যেকোনো সময় আনলিমিটেড নতুন জিমেইল তৈরি ও সাবমিট করুন!\n"
+        "5️⃣ অনুমোদিত হলে আপনার আয় <b>উত্তোলন</b> করুন!\n\n"
         "📋 <b>কমান্ডসমূহ</b>\n"
         "/start — মূল মেনু\n"
         "/settings — ভাষা পরিবর্তন করুন (English / বাংলা)\n"
         "/help — সাহায্য মেসেজ\n\n"
         "⚠️ <b>নিয়মাবলী</b>\n"
         "• শুধুমাত্র সঠিক অ্যাকাউন্ট সাবমিট করুন\n"
-        "• ৩টি স্ট্রাইক = ২৪ ঘণ্টার জন্য ব্লক\n"
+        f"• পরপর {strike_limit}টি স্ট্রাইক = অ্যাকাউন্ট স্বয়ংক্রিয়ভাবে ব্যান হবে\n"
         "• প্রতারণামূলক কাজ = স্থায়ী ব্যান",
     )
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_keyboard(lang))

@@ -91,7 +91,19 @@ async def btn_profile(message: Message) -> None:
 
     username = data.get("username") or "N/A"
     total_completed = data.get("total_completed_gmails", 0)
-    total_strikes = data.get("total_strikes", 0)
+    total_strikes = int(data.get("total_strikes") or 0)
+    is_banned = bool(data.get("is_banned", False))
+
+    strike_limit = 5
+    try:
+        bot_settings = await api.get_settings()
+        raw_limit = bot_settings.get("strike_limit") if isinstance(bot_settings, dict) else None
+        if raw_limit not in (None, ""):
+            parsed_limit = int(float(raw_limit))
+            if parsed_limit >= 1:
+                strike_limit = parsed_limit
+    except Exception:
+        pass
 
     created_raw = data.get("created_at")
     if created_raw:
@@ -111,16 +123,22 @@ async def btn_profile(message: Message) -> None:
 
     strike_line = tr(
         lang,
-        f"⚠️ <b>Strikes:</b> {total_strikes}/3",
-        f"⚠️ <b>স্ট্রাইক:</b> {total_strikes}/3",
+        f"⚠️ <b>Consecutive Strikes:</b> {total_strikes}/{strike_limit}",
+        f"⚠️ <b>ধারাবাহিক স্ট্রাইক:</b> {total_strikes}/{strike_limit}",
     )
-    if total_strikes >= 3:
+    if is_banned or total_strikes >= strike_limit:
+        strike_line += tr(
+            lang,
+            "\n🚫 <b>Status:</b> Banned (strike limit reached)",
+            "\n🚫 <b>অবস্থা:</b> ব্যান করা হয়েছে (স্ট্রাইক সীমা পূর্ণ)",
+        )
+    else:
         blocked_until = data.get("block_until") or data.get("blocked_until")
         if blocked_until:
             strike_line += tr(
                 lang,
-                f"\n🚫 <b>Blocked until:</b> <code>{blocked_until}</code>",
-                f"\n🚫 <b>ব্লক থাকবে:</b> <code>{blocked_until}</code>",
+                f"\n🚫 <b>Restricted until:</b> <code>{blocked_until}</code>",
+                f"\n🚫 <b>সীমাবদ্ধ থাকবে:</b> <code>{blocked_until}</code>",
             )
 
     lang_display = "🇧🇩 বাংলা" if lang == "bn" else "🇬🇧 English"

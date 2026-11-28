@@ -430,6 +430,7 @@ DEFAULT_SETTINGS = {
     "ref_bonus": "0.10",
     "min_withdrawal": "5.00",
     "usd_to_bdt_rate": "125.00",
+    "strike_limit": "5",
 }
 
 

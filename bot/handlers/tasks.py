@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from aiogram import Router, F
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import Message, CallbackQuery
@@ -46,8 +47,9 @@ async def _cancel(event: Message | CallbackQuery, state: FSMContext) -> None:
 
 # ── "Get Task" button ──────────────────────────────────────────────────────
 
-@router.message(F.text.in_(BTN_GET_TASK))
+@router.message(StateFilter("*"), F.text.in_(BTN_GET_TASK))
 async def btn_get_task(message: Message, state: FSMContext) -> None:
+    await state.clear()
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = await get_user_lang(tg_id)
 
@@ -366,10 +368,12 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
             lang,
             "✅ <b>Account submitted successfully!</b>\n\n"
             "Your submission is now pending admin review.\n"
-            "You'll be credited once it's approved. 🎉",
+            "You'll be credited once it's approved. 🎉\n\n"
+            "💡 You can tap <b>📋 Get Task</b> right away to create another Gmail without waiting!",
             "✅ <b>অ্যাকাউন্ট সফলভাবে সাবমিট হয়েছে!</b>\n\n"
             "আপনার সাবমিশন এখন অ্যাডমিন রিভিউয়ের জন্য অপেক্ষমাণ।\n"
-            "অনুমোদিত হলে আপনার ব্যালেন্সে টাকা যোগ হয়ে যাবে। 🎉",
+            "অনুমোদিত হলে আপনার ব্যালেন্সে টাকা যোগ হয়ে যাবে। 🎉\n\n"
+            "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করতে পারবেন!",
         ),
         parse_mode="HTML",
     )

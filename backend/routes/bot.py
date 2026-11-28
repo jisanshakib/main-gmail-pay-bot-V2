@@ -204,7 +204,7 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
     if is_banned:
         raise HTTPException(status_code=403, detail="Your account has been banned.")
 
-    # Check strike-block (24h block after every 3 strikes)
+    # Check explicit admin temporary restriction if set
     if block_until:
         try:
             block_dt = datetime.fromisoformat(str(block_until).replace("Z", "+00:00"))
@@ -217,24 +217,17 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
                 mins = int((remaining.total_seconds() % 3600) // 60)
                 raise HTTPException(
                     status_code=403,
-                    detail=f"You are temporarily blocked due to strikes. Unblocks in {hours}h {mins}m.",
+                    detail=f"Your account is temporarily restricted. Unblocks in {hours}h {mins}m.",
                 )
         except HTTPException:
             raise
         except Exception:
             pass
-        # Block expired or unparseable — clear it
+        # Restriction expired or unparseable — clear it
         core.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [telegram_id])
         core.commit()
 
-    # Check no pending submission
-    pending = gmail.execute(
-        "SELECT id FROM submissions WHERE telegram_id = ? AND status = 'pending'",
-        [telegram_id],
-    ).fetchone()
-    if pending:
-        raise HTTPException(status_code=409, detail="You already have a pending submission. Wait for review.")
-
+    # Unlimited task creation is allowed even while previous submissions are pending review.
     # Pick an active persistent recovery email (least-used first for even rotation).
     # Recovery emails stay permanently active and reusable — they are NOT consumed on assignment.
     rec_row = gmail.execute(
@@ -290,10 +283,35 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
     if sub_type == "2fa" and not secret_key_2fa:
         raise HTTPException(status_code=400, detail="secret_key_2fa is required for 2fa submissions")
 
-    # Check user exists
-    user = core.execute("SELECT telegram_id FROM users WHERE telegram_id = ?", [submission.telegram_id]).fetchone()
+    # Check user exists and is not banned/restricted (unlimited pending submissions allowed)
+    user = core.execute(
+        "SELECT telegram_id, is_banned, block_until FROM users WHERE telegram_id = ?",
+        [submission.telegram_id],
+    ).fetchone()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    if bool(user[1]):
+        raise HTTPException(status_code=403, detail="Your account has been banned.")
+    if user[2]:
+        try:
+            block_dt = datetime.fromisoformat(str(user[2]).replace("Z", "+00:00"))
+            if block_dt.tzinfo is None:
+                block_dt = block_dt.replace(tzinfo=timezone.utc)
+            now_dt = datetime.now(timezone.utc)
+            if now_dt < block_dt:
+                remaining = block_dt - now_dt
+                hours = int(remaining.total_seconds() // 3600)
+                mins = int((remaining.total_seconds() % 3600) // 60)
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Your account is temporarily restricted. Unblocks in {hours}h {mins}m.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+        core.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [submission.telegram_id])
+        core.commit()
 
     # Insert submission — UNIQUE constraint on email prevents duplicates
     try:

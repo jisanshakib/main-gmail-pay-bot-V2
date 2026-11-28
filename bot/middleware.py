@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 _ban_cache: Dict[int, tuple[bool, float]] = {}
 
 
+def invalidate_ban_cache(telegram_id: int) -> None:
+    """Immediately drop cached ban status for *telegram_id* after ban/unban or auto-ban."""
+    _ban_cache.pop(telegram_id, None)
+
+
 def _get_tg_id(event: TelegramObject) -> int | None:
     """Extract telegram user id from the event."""
     if isinstance(event, Message) and event.from_user:

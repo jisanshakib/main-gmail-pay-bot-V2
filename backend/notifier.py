@@ -99,8 +99,9 @@ def notify_submission_rejected(
     submission_type: str,
     email: str,
     strikes: int,
-    is_blocked: bool = False,
+    auto_banned: bool = False,
     reason: Optional[str] = None,
+    strike_limit: int = 5,
 ) -> None:
     lines = [
         "❌ <b>Submission Rejected</b>\n",
@@ -110,11 +111,17 @@ def notify_submission_rejected(
     clean_reason = (reason or "").strip()
     if clean_reason:
         lines.append(f"📝 <b>Note:</b> {_esc(clean_reason)}")
-    lines.append(f"⚠️ <b>Strikes:</b> {strikes} (every 3 strikes = 24h block)")
-    if is_blocked:
-        lines.append("\n🚫 <b>You have reached a 3-strike limit and are temporarily blocked for 24 hours.</b>")
+    lines.append(f"⚠️ <b>Consecutive Strikes:</b> {strikes}/{strike_limit} ({strike_limit} consecutive strikes = auto-ban)")
+    if auto_banned:
+        lines.append(
+            f"\n🚫 <b>Account Auto-Banned:</b> You reached {strike_limit} consecutive strikes, "
+            "so your account has been automatically banned. Contact support if you believe this is a mistake."
+        )
     else:
-        lines.append("\nPlease verify your account details carefully before submitting again.")
+        lines.append(
+            "\nPlease verify your account details carefully before submitting again. "
+            "An approved submission resets your consecutive strike count."
+        )
     send_telegram_notification(telegram_id, "\n".join(lines))
 
 
