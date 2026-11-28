@@ -117,6 +117,14 @@ class SubmissionResponse(BaseModel):
     submitted_at: Optional[str] = None
 
 
+class UserSubmissionHistoryItem(BaseModel):
+    id: int
+    submission_type: str = "normal"
+    email: str = ""
+    status: str = "pending"
+    submitted_at: Optional[str] = None
+
+
 # ── Persistent Recovery Emails ───────────────────────────────────
 
 class RecoveryEmailEntry(BaseModel):

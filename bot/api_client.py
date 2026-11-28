@@ -94,6 +94,15 @@ class APIClient:
         """Get user profile + stats."""
         return await self._request("GET", f"/api/bot/user-info/{telegram_id}")
 
+    async def get_user_submissions(self, telegram_id: int, days: int = 7) -> list[dict]:
+        """Get user's Gmail submissions from the last *days* (default 7)."""
+        res = await self._request(
+            "GET",
+            f"/api/bot/user-submissions/{telegram_id}",
+            params={"days": days},
+        )
+        return res if isinstance(res, list) else []
+
     async def get_user_language(self, telegram_id: int) -> dict:
         """Get a user's saved language preference ('en', 'bn', or None)."""
         return await self._request("GET", f"/api/bot/user-language/{telegram_id}")

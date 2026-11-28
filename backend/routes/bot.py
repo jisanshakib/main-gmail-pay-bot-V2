@@ -7,9 +7,9 @@ import random
 import re
 import secrets
 import string
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
 from ..models import (
@@ -20,6 +20,7 @@ from ..models import (
     UserLanguageUpdate,
     UserRegister,
     UserResponse,
+    UserSubmissionHistoryItem,
     WithdrawalRequest,
 )
 
@@ -418,3 +419,60 @@ def get_user_info(telegram_id: int, db=Depends(get_core_db)):
         block_until=row[8],
         created_at=row[9],
     )
+
+
+def _parse_utc_timestamp(raw) -> datetime | None:
+    """Parse ISO-8601 or SQLite 'YYYY-MM-DD HH:MM:SS' timestamps into timezone-aware UTC datetimes."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+@router.get("/user-submissions/{telegram_id}", response_model=list[UserSubmissionHistoryItem])
+def get_user_recent_submissions(
+    telegram_id: int,
+    days: int = Query(default=7, ge=1, le=90),
+    gmail=Depends(get_gmail_db),
+):
+    """Return a user's Gmail submissions from the last *days* (default 7 days), newest first."""
+    ensure_gmail_schema(gmail)
+    rows = gmail.execute(
+        "SELECT id, submission_type, email, status, submitted_at "
+        "FROM submissions "
+        "WHERE telegram_id = ? "
+        "ORDER BY COALESCE(submitted_at, '') DESC, id DESC",
+        [telegram_id],
+    ).fetchall() or []
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
+    recent: list[tuple[datetime, int, UserSubmissionHistoryItem]] = []
+    for r in rows:
+        dt = _parse_utc_timestamp(r[4])
+        if dt is None or dt < cutoff:
+            continue
+        sub_id = int(r[0] or 0)
+        recent.append((
+            dt,
+            sub_id,
+            UserSubmissionHistoryItem(
+                id=sub_id,
+                submission_type=str(r[1] or "normal").strip().lower(),
+                email=str(r[2] or "").strip(),
+                status=str(r[3] or "pending").strip().lower(),
+                submitted_at=None if r[4] is None else str(r[4]),
+            ),
+        ))
+
+    recent.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in recent]
