@@ -1,22 +1,25 @@
 """
 Gmail Bot Admin Panel — Application Entrypoint.
-Loads Render backend SERVER_URL from .env (next to script or compiled .exe).
+PyInstaller-compatible with dynamic path resolution, DPI support, and persisted theme.
 """
 
 import os
 import sys
 import traceback
 from PyQt6.QtWidgets import QApplication, QMessageBox
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QSettings
 
 
 def get_base_path() -> str:
+    """Return the base path for bundled resources.
+    Works both in dev mode and when compiled with PyInstaller --onefile."""
     if getattr(sys, "frozen", False):
         return sys._MEIPASS
     return os.path.dirname(os.path.abspath(__file__))
 
 
 def get_config_dir() -> str:
+    """Return writable config directory next to the .exe (or script)."""
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
@@ -32,7 +35,10 @@ except ImportError:
 
 from api_client import ApiClient
 from login import LoginWindow
-from styles import DARK_THEME
+from styles import get_theme_stylesheet
+
+BASE_PATH = get_base_path()
+CONFIG_DIR = get_config_dir()
 
 
 def global_exception_handler(exc_type, exc_value, exc_tb):
@@ -61,12 +67,16 @@ def main():
     app.setApplicationName("Gmail Bot Admin")
     app.setOrganizationName("GmailBotAdmin")
     app.setOrganizationDomain("gmailbot.local")
-    app.setStyleSheet(DARK_THEME)
+
+    # Apply persisted theme (default dark)
+    settings = QSettings("GmailBotAdmin", "Desktop")
+    theme = str(settings.value("theme", "dark") or "dark")
+    app.setStyleSheet(get_theme_stylesheet(theme))
 
     default_url = (
         os.environ.get("SERVER_URL")
         or os.environ.get("RENDER_API_URL")
-        or "https://gmail-bot-system.onrender.com"
+        or "https://main-gmail-pay-bot-v2.onrender.com"
     ).strip()
     api_client = ApiClient(server_url=default_url)
 

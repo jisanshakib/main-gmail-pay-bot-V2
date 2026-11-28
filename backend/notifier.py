@@ -1,0 +1,192 @@
+"""
+Instant Telegram Bot inbox notifications for admin moderation & review actions.
+Uses the Telegram Bot HTTP API directly via standard-library urllib so it works
+regardless of whether the bot runs embedded or standalone, and never blocks or
+breaks admin API responses when a user has blocked the bot or chat ID is invalid.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+
+def _esc(val: object) -> str:
+    return html.escape("" if val is None else str(val))
+
+
+def send_telegram_notification(telegram_id: int | None, text: str) -> bool:
+    """Send an HTML notification message to *telegram_id* via the Telegram Bot API.
+    Returns True if delivered, False otherwise. Never raises."""
+    if not telegram_id:
+        return False
+    try:
+        chat_id = int(telegram_id)
+        if chat_id <= 0:
+            return False
+    except (ValueError, TypeError):
+        return False
+
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        logger.debug("[NOTIFY] BOT_TOKEN not set; skipping notification to %s", chat_id)
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            body = ""
+        # Common expected cases: 403 bot blocked by user, 400 chat not found
+        logger.warning(
+            "[NOTIFY] Telegram API HTTP %s for chat_id=%s: %s",
+            exc.code, chat_id, body[:200],
+        )
+        return False
+    except Exception as exc:
+        logger.warning("[NOTIFY] Failed to notify chat_id=%s: %s", chat_id, exc)
+        return False
+
+
+def notify_submission_approved(
+    telegram_id: int,
+    submission_id: int,
+    submission_type: str,
+    email: str,
+    reward: float,
+    new_balance: Optional[float] = None,
+) -> None:
+    lines = [
+        "✅ <b>Submission Approved!</b>\n",
+        f"📋 <b>Task ID:</b> #{submission_id} ({_esc(submission_type.upper())})",
+        f"📧 <b>Account:</b> <code>{_esc(email)}</code>",
+        f"💵 <b>Reward Credited:</b> <b>+${reward:.2f}</b>",
+    ]
+    if new_balance is not None:
+        lines.append(f"💰 <b>Available Balance:</b> <b>${new_balance:.2f}</b>")
+    lines.append("\nThank you for your work! 🎉")
+    send_telegram_notification(telegram_id, "\n".join(lines))
+
+
+def notify_submission_rejected(
+    telegram_id: int,
+    submission_id: int,
+    submission_type: str,
+    email: str,
+    strikes: int,
+    is_blocked: bool = False,
+    reason: Optional[str] = None,
+) -> None:
+    lines = [
+        "❌ <b>Submission Rejected</b>\n",
+        f"📋 <b>Task ID:</b> #{submission_id} ({_esc(submission_type.upper())})",
+        f"📧 <b>Account:</b> <code>{_esc(email)}</code>",
+    ]
+    clean_reason = (reason or "").strip()
+    if clean_reason:
+        lines.append(f"📝 <b>Note:</b> {_esc(clean_reason)}")
+    lines.append(f"⚠️ <b>Strikes:</b> {strikes} (every 3 strikes = 24h block)")
+    if is_blocked:
+        lines.append("\n🚫 <b>You have reached a 3-strike limit and are temporarily blocked for 24 hours.</b>")
+    else:
+        lines.append("\nPlease verify your account details carefully before submitting again.")
+    send_telegram_notification(telegram_id, "\n".join(lines))
+
+
+def notify_withdrawal_approved(
+    telegram_id: int,
+    withdrawal_id: int,
+    method: str,
+    wallet_or_number: str,
+    amount: float,
+) -> None:
+    lines = [
+        "✅ <b>Withdrawal Approved!</b>\n",
+        f"🧾 <b>Request ID:</b> #{withdrawal_id}",
+        f"💳 <b>Method:</b> {_esc(method)}",
+        f"📍 <b>Destination:</b> <code>{_esc(wallet_or_number)}</code>",
+        f"💵 <b>Amount:</b> <b>${amount:.2f}</b>\n",
+        "Your payout has been approved and processed. 🎉",
+    ]
+    send_telegram_notification(telegram_id, "\n".join(lines))
+
+
+def notify_withdrawal_rejected(
+    telegram_id: int,
+    withdrawal_id: int,
+    amount: float,
+    new_balance: Optional[float] = None,
+    reason: Optional[str] = None,
+) -> None:
+    lines = [
+        "❌ <b>Withdrawal Rejected &amp; Refunded</b>\n",
+        f"🧾 <b>Request ID:</b> #{withdrawal_id}",
+        f"💵 <b>Refunded Amount:</b> <b>+${amount:.2f}</b>",
+    ]
+    clean_reason = (reason or "").strip()
+    if clean_reason:
+        lines.append(f"📝 <b>Note:</b> {_esc(clean_reason)}")
+    if new_balance is not None:
+        lines.append(f"💰 <b>Available Balance:</b> <b>${new_balance:.2f}</b>")
+    send_telegram_notification(telegram_id, "\n".join(lines))
+
+
+def notify_ban_status(telegram_id: int, banned: bool, reason: Optional[str] = None) -> None:
+    if banned:
+        lines = [
+            "🚫 <b>Account Suspended</b>\n",
+            "Your account has been banned by an administrator.",
+        ]
+        clean_reason = (reason or "").strip()
+        if clean_reason:
+            lines.append(f"📝 <b>Reason:</b> {_esc(clean_reason)}")
+        lines.append("\nContact support if you believe this is a mistake.")
+    else:
+        lines = [
+            "✅ <b>Account Restored</b>\n",
+            "Your account has been unbanned. You may resume using the bot.",
+        ]
+    send_telegram_notification(telegram_id, "\n".join(lines))
+
+
+def notify_balance_adjusted(
+    telegram_id: int,
+    amount: float,
+    new_balance: float,
+    reason: Optional[str] = None,
+) -> None:
+    sign = "+" if amount >= 0 else "-"
+    lines = [
+        "💰 <b>Balance Updated by Admin</b>\n",
+        f"🔄 <b>Adjustment:</b> <b>{sign}${abs(amount):.2f}</b>",
+        f"💵 <b>New Available Balance:</b> <b>${new_balance:.2f}</b>",
+    ]
+    clean_reason = (reason or "").strip()
+    if clean_reason:
+        lines.append(f"📝 <b>Note:</b> {_esc(clean_reason)}")
+    send_telegram_notification(telegram_id, "\n".join(lines))

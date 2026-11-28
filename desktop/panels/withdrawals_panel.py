@@ -1,19 +1,24 @@
 """
 Withdrawal management panel — view, approve, reject with auto-refund warning,
-minimum withdrawal limit control, and one-click wallet copy.
+minimum withdrawal limit control, zero-clipping action buttons, and one-click copy.
 """
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidgetItem,
     QPushButton, QComboBox, QLabel, QHeaderView, QMessageBox,
-    QAbstractItemView, QDoubleSpinBox, QFrame,
+    QDoubleSpinBox, QFrame, QInputDialog,
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont
 
 from api_client import ApiClient
 from workers import ApiWorker
-from copyable_table import CopyableTable, copy_to_clipboard
+from copyable_table import (
+    CopyableTable,
+    NumericTableItem,
+    copy_to_clipboard,
+    make_icon_action_btn,
+    make_table_cell_widget,
+)
 
 
 class WithdrawalsPanel(QWidget):
@@ -22,64 +27,64 @@ class WithdrawalsPanel(QWidget):
     def __init__(self, api: ApiClient):
         super().__init__()
         self.api = api
-        self._worker: ApiWorker | None = None
-        self._limit_worker: ApiWorker | None = None
+        self._req_seq = 0
         self._build_ui()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
+        root.setContentsMargins(24, 20, 24, 20)
         root.setSpacing(14)
 
         # Header
         header = QHBoxLayout()
+        header.setSpacing(10)
         title = QLabel("Withdrawals")
         title.setProperty("cssClass", "heading")
-        f = QFont(); f.setPointSize(18); f.setBold(True); title.setFont(f)
         header.addWidget(title)
         header.addStretch()
 
         header.addWidget(QLabel("Filter:"))
         self.status_filter = QComboBox()
         self.status_filter.addItems(["Pending", "Approved", "Rejected", "All"])
+        self.status_filter.setMinimumHeight(34)
         self.status_filter.currentTextChanged.connect(self.refresh)
         header.addWidget(self.status_filter)
 
         self.refresh_btn = QPushButton("⟳  Refresh")
         self.refresh_btn.setProperty("cssClass", "primary")
+        self.refresh_btn.setMinimumHeight(34)
         self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refresh_btn.clicked.connect(self.refresh)
         header.addWidget(self.refresh_btn)
         root.addLayout(header)
 
-        # Minimum Withdrawal Control Bar (accessible to all admins & owners)
+        # Minimum Withdrawal Control Bar (theme-aware card)
         limit_bar = QFrame()
-        limit_bar.setStyleSheet(
-            "QFrame { background-color: #181825; border: 1px solid #313244; border-radius: 8px; }"
-        )
+        limit_bar.setProperty("cssClass", "surface-card")
         limit_layout = QHBoxLayout(limit_bar)
-        limit_layout.setContentsMargins(14, 10, 14, 10)
+        limit_layout.setContentsMargins(16, 12, 16, 12)
         limit_layout.setSpacing(12)
 
         limit_lbl = QLabel("📌 Minimum Withdrawal Limit:")
-        limit_lbl.setStyleSheet("font-weight: 600; color: #cdd6f4; border: none;")
+        limit_lbl.setStyleSheet("font-weight: 600;")
         limit_layout.addWidget(limit_lbl)
 
         self.min_wd_spin = QDoubleSpinBox()
         self.min_wd_spin.setRange(0.0, 999999.0)
         self.min_wd_spin.setDecimals(2)
         self.min_wd_spin.setPrefix("$ ")
-        self.min_wd_spin.setMinimumWidth(140)
+        self.min_wd_spin.setMinimumSize(140, 34)
         limit_layout.addWidget(self.min_wd_spin)
 
         self.save_limit_btn = QPushButton("💾 Update Limit")
         self.save_limit_btn.setProperty("cssClass", "primary")
+        self.save_limit_btn.setMinimumSize(128, 34)
         self.save_limit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_limit_btn.clicked.connect(self._save_min_withdrawal)
         limit_layout.addWidget(self.save_limit_btn)
 
         self.limit_status = QLabel("")
-        self.limit_status.setStyleSheet("color: #a6adc8; font-size: 12px; border: none;")
+        self.limit_status.setProperty("cssClass", "muted")
         limit_layout.addWidget(self.limit_status)
         limit_layout.addStretch()
         root.addWidget(limit_bar)
@@ -87,12 +92,12 @@ class WithdrawalsPanel(QWidget):
         # Status + copy hint
         status_row = QHBoxLayout()
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        self.status_label.setProperty("cssClass", "muted")
         status_row.addWidget(self.status_label)
         status_row.addStretch()
 
-        hint = QLabel("💡 Click any cell to copy • Click 📋 to copy wallet/number")
-        hint.setStyleSheet("color: #7f849c; font-size: 11px;")
+        hint = QLabel("💡 Click any cell to copy • Click 📋 in Actions to copy wallet/number")
+        hint.setProperty("cssClass", "hint")
         status_row.addWidget(hint)
         root.addLayout(status_row)
 
@@ -100,27 +105,40 @@ class WithdrawalsPanel(QWidget):
         cols = ["ID", "Telegram ID", "Method", "Wallet/Number", "Amount", "Status", "Requested At", "Actions"]
         self.table = CopyableTable(0, len(cols), skip_copy_columns={7})
         self.table.setHorizontalHeaderLabels(cols)
-        self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSortingEnabled(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
-        root.addWidget(self.table)
+
+        hdr = self.table.horizontalHeader()
+        for i in range(len(cols)):
+            hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 64)   # ID
+        self.table.setColumnWidth(1, 125)  # Telegram ID
+        self.table.setColumnWidth(2, 120)  # Method
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)  # Wallet/Number
+        self.table.setColumnWidth(4, 100)  # Amount
+        self.table.setColumnWidth(5, 96)   # Status
+        self.table.setColumnWidth(6, 170)  # Requested At
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(7, 140)  # Actions: 📋 ✅ ❌
+
+        root.addWidget(self.table, 1)
 
     def refresh(self):
+        self._req_seq += 1
+        req_id = self._req_seq
         self.refresh_btn.setEnabled(False)
-        self.status_label.setText("Loading…")
-        status = self.status_filter.currentText().lower()
-        self._worker = ApiWorker(self.api.get_withdrawals, status)
-        self._worker.finished.connect(self._populate)
-        self._worker.error.connect(self._on_error)
-        self._worker.start()
+        self.status_label.setText("Loading withdrawals…")
+        self.status_label.setStyleSheet("")
 
-        self._limit_worker = ApiWorker(self.api.get_settings)
-        self._limit_worker.finished.connect(self._on_settings_loaded)
-        self._limit_worker.error.connect(lambda _: None)
-        self._limit_worker.start()
+        status = self.status_filter.currentText().lower()
+        w = ApiWorker(self.api.get_withdrawals, status)
+        w.finished.connect(lambda data, r=req_id: self._populate(data, r))
+        w.error.connect(lambda msg, r=req_id: self._on_error(msg, r))
+        w.start()
+
+        w_set = ApiWorker(self.api.get_settings)
+        w_set.finished.connect(self._on_settings_loaded)
+        w_set.error.connect(lambda _: None)
+        w_set.start()
 
     def _on_settings_loaded(self, data):
         if isinstance(data, dict):
@@ -133,130 +151,158 @@ class WithdrawalsPanel(QWidget):
         val = f"{self.min_wd_spin.value():.2f}"
         self.save_limit_btn.setEnabled(False)
         self.limit_status.setText("Saving…")
-        self.limit_status.setStyleSheet("color: #a6adc8; font-size: 12px; border: none;")
+        self.limit_status.setStyleSheet("")
 
         w = ApiWorker(self.api.update_settings, "min_withdrawal", val)
         w.finished.connect(lambda _: self._on_limit_saved(val))
         w.error.connect(self._on_limit_error)
         w.start()
-        self._limit_worker = w
 
     def _on_limit_saved(self, val: str):
         self.save_limit_btn.setEnabled(True)
         self.limit_status.setText(f"✅ Saved (${val})")
-        self.limit_status.setStyleSheet("color: #a6e3a1; font-size: 12px; border: none;")
+        self.limit_status.setStyleSheet("color: #22c55e; font-size: 12px; font-weight: 600;")
 
     def _on_limit_error(self, msg: str):
         self.save_limit_btn.setEnabled(True)
         self.limit_status.setText(f"Error: {msg}")
-        self.limit_status.setStyleSheet("color: #f38ba8; font-size: 12px; border: none;")
-        QMessageBox.warning(self, "Error", msg)
+        self.limit_status.setStyleSheet("color: #f43f5e; font-size: 12px;")
+        QMessageBox.warning(self, "Save Error", msg)
 
-    def _populate(self, data):
+    def _populate(self, data, req_id: int):
+        if req_id != self._req_seq:
+            return
         self.refresh_btn.setEnabled(True)
+
         if data is None:
             data = []
         if isinstance(data, dict):
             data = data.get("withdrawals", data.get("data", []))
         if not isinstance(data, list):
             data = []
-        self.status_label.setText(f"{len(data)} withdrawal(s)")
-        self.status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+
+        if not data:
+            self.status_label.setText("No withdrawals found for this filter.")
+        else:
+            self.status_label.setText(f"Showing {len(data)} withdrawal(s)")
+        self.status_label.setStyleSheet("")
+
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
 
         for w in data:
+            if not isinstance(w, dict):
+                continue
             row = self.table.rowCount()
             self.table.insertRow(row)
-            wid = w.get("id", "")
+            self.table.setRowHeight(row, CopyableTable.DEFAULT_ROW_HEIGHT)
+
+            wid = w.get("id", 0) or 0
+            try:
+                wid_int = int(wid)
+            except (ValueError, TypeError):
+                wid_int = 0
+
+            tg_raw = w.get("telegram_id", 0) or 0
+            try:
+                tg_int = int(tg_raw)
+            except (ValueError, TypeError):
+                tg_int = 0
+
+            amount_val = float(w.get("amount") or 0.0)
             wallet = str(w.get("wallet_or_number") or "")
+            status_val = str(w.get("status") or "pending")
 
-            values = [
-                str(wid),
-                str(w.get("telegram_id") or ""),
-                str(w.get("method") or ""),
-                wallet,
-                f"${float(w.get('amount') or 0):.2f}",
-                str(w.get("status") or ""),
-                str(w.get("requested_at") or ""),
-            ]
-            for col, val in enumerate(values):
-                item = QTableWidgetItem(val)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if col == 5:
-                    if val == "pending":
-                        item.setForeground(Qt.GlobalColor.yellow)
-                    elif val == "approved":
-                        item.setForeground(Qt.GlobalColor.green)
-                    elif val == "rejected":
-                        item.setForeground(Qt.GlobalColor.red)
-                self.table.setItem(row, col, item)
+            self.table.setItem(row, 0, NumericTableItem(str(wid_int), wid_int))
+            self.table.setItem(row, 1, NumericTableItem(str(tg_raw), tg_int))
 
-            actions_widget = QWidget()
-            actions_layout = QHBoxLayout(actions_widget)
-            actions_layout.setContentsMargins(4, 2, 4, 2)
-            actions_layout.setSpacing(4)
+            method_item = QTableWidgetItem(str(w.get("method") or ""))
+            method_item.setFlags(method_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, 2, method_item)
 
-            copy_btn = QPushButton("📋")
-            copy_btn.setToolTip("Copy wallet/phone number")
-            copy_btn.setFixedSize(32, 28)
-            copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            copy_btn.clicked.connect(lambda _, addr=wallet: copy_to_clipboard(addr, widget=self, label="Wallet"))
-            actions_layout.addWidget(copy_btn)
+            wallet_item = QTableWidgetItem(wallet)
+            wallet_item.setFlags(wallet_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            if wallet:
+                wallet_item.setToolTip(f"{wallet}  (click to copy)")
+            self.table.setItem(row, 3, wallet_item)
 
-            status_val = w.get("status", "")
+            self.table.setItem(row, 4, NumericTableItem(f"${amount_val:.2f}", amount_val))
+
+            status_item = QTableWidgetItem(status_val.capitalize())
+            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             if status_val == "pending":
-                approve_btn = QPushButton("✅")
-                approve_btn.setToolTip("Approve Withdrawal")
-                approve_btn.setProperty("cssClass", "success")
-                approve_btn.setFixedSize(32, 28)
-                approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                approve_btn.clicked.connect(lambda _, i=wid: self._approve(i))
-                actions_layout.addWidget(approve_btn)
+                status_item.setForeground(Qt.GlobalColor.darkYellow)
+            elif status_val == "approved":
+                status_item.setForeground(Qt.GlobalColor.darkGreen)
+            elif status_val == "rejected":
+                status_item.setForeground(Qt.GlobalColor.red)
+            self.table.setItem(row, 5, status_item)
 
-                reject_btn = QPushButton("❌")
-                reject_btn.setToolTip("Reject Withdrawal")
-                reject_btn.setProperty("cssClass", "danger")
-                reject_btn.setFixedSize(32, 28)
-                reject_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                reject_btn.clicked.connect(lambda _, i=wid: self._reject(i))
-                actions_layout.addWidget(reject_btn)
+            req_item = QTableWidgetItem(str(w.get("requested_at") or ""))
+            req_item.setFlags(req_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, 6, req_item)
 
-            self.table.setCellWidget(row, 7, actions_widget)
+            # Action buttons (never clipped)
+            btns: list[QPushButton] = []
+            copy_btn = make_icon_action_btn("📋", "Copy wallet/phone number", "table-icon")
+            copy_btn.clicked.connect(lambda _, addr=wallet: copy_to_clipboard(addr, widget=self, label="Wallet"))
+            btns.append(copy_btn)
+
+            if status_val == "pending":
+                approve_btn = make_icon_action_btn("✅", "Approve withdrawal", "table-icon-success")
+                approve_btn.clicked.connect(lambda _, i=wid_int, b=approve_btn: self._approve(i, b))
+                btns.append(approve_btn)
+
+                reject_btn = make_icon_action_btn("❌", "Reject withdrawal (auto-refund)", "table-icon-danger")
+                reject_btn.clicked.connect(lambda _, i=wid_int, b=reject_btn: self._reject(i, b))
+                btns.append(reject_btn)
+
+            self.table.setCellWidget(row, 7, make_table_cell_widget(btns))
 
         self.table.setSortingEnabled(True)
 
-    def _on_error(self, msg: str):
+    def _on_error(self, msg: str, req_id: int):
+        if req_id != self._req_seq:
+            return
         self.refresh_btn.setEnabled(True)
         self.status_label.setText(f"Error: {msg}")
-        self.status_label.setStyleSheet("color: #f38ba8; font-size: 12px;")
+        self.status_label.setStyleSheet("color: #f43f5e; font-size: 12px; font-weight: 500;")
 
-    def _approve(self, withdrawal_id):
+    def _approve(self, withdrawal_id: int, btn: QPushButton | None = None):
         reply = QMessageBox.question(
             self, "Confirm Approval",
             f"Approve withdrawal #{withdrawal_id}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            w = ApiWorker(self.api.approve_withdrawal, int(withdrawal_id))
+            if btn:
+                btn.setEnabled(False)
+            w = ApiWorker(self.api.approve_withdrawal, withdrawal_id)
             w.finished.connect(lambda _: self.refresh())
-            w.error.connect(lambda m: QMessageBox.warning(self, "Error", m))
+            w.error.connect(lambda m: (
+                btn.setEnabled(True) if btn else None,
+                QMessageBox.warning(self, "Error", m),
+            ))
             w.start()
-            self._worker = w
 
-    def _reject(self, withdrawal_id):
-        reply = QMessageBox.warning(
-            self, "Confirm Rejection",
-            f"Reject withdrawal #{withdrawal_id}?\n\n"
-            "⚠️  The withdrawal amount will be automatically refunded to the user's main balance.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+    def _reject(self, withdrawal_id: int, btn: QPushButton | None = None):
+        reason, ok = QInputDialog.getText(
+            self,
+            "Confirm Rejection",
+            f"Reject withdrawal #{withdrawal_id}?\n"
+            "⚠️ The withdrawal amount will be automatically refunded and the user notified in Telegram.\n\n"
+            "Optional rejection reason / note (leave blank for none):",
         )
-        if reply == QMessageBox.StandardButton.Yes:
-            w = ApiWorker(self.api.reject_withdrawal, int(withdrawal_id))
+        if ok:
+            if btn:
+                btn.setEnabled(False)
+            w = ApiWorker(self.api.reject_withdrawal, withdrawal_id, reason.strip())
             w.finished.connect(lambda _: self.refresh())
-            w.error.connect(lambda m: QMessageBox.warning(self, "Error", m))
+            w.error.connect(lambda m: (
+                btn.setEnabled(True) if btn else None,
+                QMessageBox.warning(self, "Error", m),
+            ))
             w.start()
-            self._worker = w
 
     def showEvent(self, event):
         super().showEvent(event)

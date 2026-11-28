@@ -28,6 +28,7 @@ class UserResponse(BaseModel):
 
 class UserBanAction(BaseModel):
     ban: bool
+    reason: Optional[str] = None
 
 
 # ── Admin Auth ────────────────────────────────────────────────────
@@ -70,7 +71,7 @@ class WithdrawalRequest(BaseModel):
 
 
 class WithdrawalAction(BaseModel):
-    pass  # No body needed; action determined by endpoint
+    reason: Optional[str] = None
 
 
 class WithdrawalResponse(BaseModel):
@@ -95,7 +96,7 @@ class SubmissionCreate(BaseModel):
 
 
 class SubmissionAction(BaseModel):
-    pass  # No body needed
+    reason: Optional[str] = None
 
 
 class SubmissionResponse(BaseModel):
@@ -163,6 +164,7 @@ class BalanceAdjustment(BaseModel):
     amount: float
     owner_password: Optional[str] = None
     password: Optional[str] = None
+    reason: Optional[str] = None
 
 
 # ── Export ────────────────────────────────────────────────────────

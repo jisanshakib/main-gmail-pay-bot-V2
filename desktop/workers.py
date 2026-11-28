@@ -1,10 +1,15 @@
 """
 QThread workers for running API calls off the UI thread.
-All errors are caught and forwarded as user-friendly strings.
+Includes safe lifetime retention so overlapping refreshes or rapid tab switches
+never trigger Qt's 'QThread: Destroyed while thread is still running' crash.
 """
 
+from typing import Any, Callable
 from PyQt6.QtCore import QThread, pyqtSignal
-from typing import Callable, Any
+
+
+# Retain strong references to running workers until Qt finishes tearing them down
+_ACTIVE_WORKERS: set["ApiWorker"] = set()
 
 
 class ApiWorker(QThread):
@@ -24,6 +29,16 @@ class ApiWorker(QThread):
         self._fn = fn
         self._args = args
         self._kwargs = kwargs
+        # QThread's built-in finished() (0 args) fires when run() exits completely
+        super().finished.connect(self._on_thread_done)
+
+    def start(self, priority: QThread.Priority = QThread.Priority.InheritPriority):
+        _ACTIVE_WORKERS.add(self)
+        super().start(priority)
+
+    def _on_thread_done(self):
+        _ACTIVE_WORKERS.discard(self)
+        self.deleteLater()
 
     def run(self):
         try:

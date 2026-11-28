@@ -1,16 +1,16 @@
 """
-Main Dashboard window — sidebar navigation + stacked panels.
-Admins and Owners have unified full access to all operational panels.
+Main Dashboard window — sidebar navigation, stacked panels, and Dark/Light theme switcher.
+Admins and Owners share unified full access to all operational panels.
 """
 
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QStackedWidget, QSizePolicy, QStatusBar,
 )
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import Qt, QSettings
 
 from api_client import ApiClient
+from styles import get_theme_stylesheet
 from panels.stats_panel import StatsPanel
 from panels.submissions_panel import SubmissionsPanel
 from panels.users_panel import UsersPanel
@@ -30,9 +30,6 @@ class SidebarButton(QPushButton):
         self.setCheckable(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumHeight(44)
-        f = QFont()
-        f.setPointSize(12)
-        self.setFont(f)
 
     def set_active(self, active: bool):
         self.setProperty("active", "true" if active else "false")
@@ -41,7 +38,7 @@ class SidebarButton(QPushButton):
 
 
 class DashboardWindow(QMainWindow):
-    """Main admin dashboard with sidebar navigation (unified admin/owner permissions)."""
+    """Main admin dashboard with sidebar navigation and live theme toggle."""
 
     def __init__(
         self,
@@ -57,10 +54,11 @@ class DashboardWindow(QMainWindow):
         self.role = role
         self.login_window = login_window
         self.current_admin_id = current_admin_id
+        self._settings = QSettings("GmailBotAdmin", "Desktop")
 
         self.setWindowTitle("Gmail Bot Admin Panel")
-        self.setMinimumSize(1000, 650)
-        self.resize(1400, 850)
+        self.setMinimumSize(1040, 680)
+        self.resize(1380, 840)
 
         self._sidebar_buttons: list[tuple[SidebarButton, str]] = []
         self._build_ui()
@@ -76,31 +74,37 @@ class DashboardWindow(QMainWindow):
         # ---- Top bar ----
         topbar = QWidget()
         topbar.setObjectName("topbar")
-        topbar.setFixedHeight(52)
+        topbar.setMinimumHeight(56)
         topbar_layout = QHBoxLayout(topbar)
-        topbar_layout.setContentsMargins(20, 0, 20, 0)
+        topbar_layout.setContentsMargins(20, 8, 20, 8)
+        topbar_layout.setSpacing(12)
 
         app_title = QLabel("📧  Gmail Bot Admin")
-        app_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #4fc3f7;")
+        app_title.setProperty("cssClass", "app-title")
         topbar_layout.addWidget(app_title)
         topbar_layout.addStretch()
 
+        self.theme_btn = QPushButton()
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.setMinimumHeight(34)
+        self.theme_btn.clicked.connect(self._toggle_theme)
+        self._sync_theme_button()
+        topbar_layout.addWidget(self.theme_btn)
+
         role_badge = QLabel(f"{'👑' if self.role == 'owner' else '🛡️'} {self.role.upper()}")
-        role_badge.setStyleSheet(
-            f"color: {'#f9e2af' if self.role == 'owner' else '#4fc3f7'}; "
-            "font-weight: 600; font-size: 11px; padding: 3px 10px; "
-            "border-radius: 10px; background-color: rgba(255,255,255,0.06);"
+        role_badge.setProperty(
+            "cssClass", "role-badge-owner" if self.role == "owner" else "role-badge-admin"
         )
         topbar_layout.addWidget(role_badge)
 
-        user_label = QLabel(f"  Logged in as  {self.username}")
-        user_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        user_label = QLabel(f"Signed in as  {self.username}")
+        user_label.setProperty("cssClass", "muted")
         topbar_layout.addWidget(user_label)
 
         logout_btn = QPushButton("Logout")
         logout_btn.setProperty("cssClass", "danger")
         logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        logout_btn.setFixedHeight(30)
+        logout_btn.setMinimumSize(82, 34)
         logout_btn.clicked.connect(self._logout)
         topbar_layout.addWidget(logout_btn)
 
@@ -115,12 +119,11 @@ class DashboardWindow(QMainWindow):
         # Sidebar
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(226)
         sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(0, 10, 0, 10)
-        sidebar_layout.setSpacing(2)
+        sidebar_layout.setContentsMargins(0, 12, 0, 12)
+        sidebar_layout.setSpacing(3)
 
-        # All nav items accessible equally to both Admin and Owner
         nav_items = [
             ("📊", "Dashboard",        "stats"),
             ("📋", "Submissions",      "submissions"),
@@ -146,18 +149,34 @@ class DashboardWindow(QMainWindow):
 
         sidebar_layout.addStretch()
 
-        ver_label = QLabel("  v1.1.0")
-        ver_label.setStyleSheet("color: #45475a; font-size: 10px; padding: 8px;")
+        ver_label = QLabel("  v2.0.0  •  Render + Supabase")
+        ver_label.setProperty("cssClass", "hint")
+        ver_label.setContentsMargins(12, 8, 12, 4)
         sidebar_layout.addWidget(ver_label)
 
         content_layout.addWidget(sidebar)
-        content_layout.addWidget(self.stack)
-        main_layout.addWidget(content)
+        content_layout.addWidget(self.stack, 1)
+        main_layout.addWidget(content, 1)
 
         # Status bar
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage(f"Connected to {self.api.server_url}  •  Tip: Click any table cell to copy")
+        self.status.showMessage(f"Connected to {self.api.server_url}  •  Click any table cell to copy")
+
+    def _sync_theme_button(self):
+        current = str(self._settings.value("theme", "dark") or "dark")
+        self.theme_btn.setText("☀️ Light" if current == "dark" else "🌙 Dark")
+
+    def _toggle_theme(self):
+        current = str(self._settings.value("theme", "dark") or "dark")
+        nxt = "light" if current == "dark" else "dark"
+        self._settings.setValue("theme", nxt)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(get_theme_stylesheet(nxt))
+        self._sync_theme_button()
+        if self.login_window is not None and hasattr(self.login_window, "_sync_theme_button"):
+            self.login_window._sync_theme_button()
 
     def _create_panel(self, key: str) -> QWidget:
         if key == "stats":
@@ -181,7 +200,14 @@ class DashboardWindow(QMainWindow):
             btn.set_active(i == index)
         self.stack.setCurrentIndex(index)
 
+    def _stop_timers(self):
+        for i in range(self.stack.count()):
+            panel = self.stack.widget(i)
+            if hasattr(panel, "_timer"):
+                panel._timer.stop()
+
     def _logout(self):
+        self._stop_timers()
         self.api.logout()
         if self.login_window:
             self.login_window.show()
@@ -189,8 +215,5 @@ class DashboardWindow(QMainWindow):
         self.close()
 
     def closeEvent(self, event):
-        for i in range(self.stack.count()):
-            panel = self.stack.widget(i)
-            if hasattr(panel, "_timer"):
-                panel._timer.stop()
+        self._stop_timers()
         super().closeEvent(event)

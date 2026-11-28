@@ -8,7 +8,7 @@ import io
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from ..auth import create_access_token, get_current_admin, verify_password
@@ -24,11 +24,20 @@ from ..models import (
     RecoveryEmailBulkUpload,
     RecoveryEmailResponse,
     RecoveryEmailToggle,
+    SubmissionAction,
     SubmissionResponse,
     TokenResponse,
     UserBanAction,
     UserResponse,
+    WithdrawalAction,
     WithdrawalResponse,
+)
+from ..notifier import (
+    notify_ban_status,
+    notify_submission_approved,
+    notify_submission_rejected,
+    notify_withdrawal_approved,
+    notify_withdrawal_rejected,
 )
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -173,59 +182,78 @@ def list_submissions(
 @router.post("/submissions/{submission_id}/approve", response_model=MessageResponse)
 def approve_submission(
     submission_id: int,
+    background_tasks: BackgroundTasks,
     admin: dict = Depends(get_current_admin),
     core=Depends(get_core_db),
     gmail=Depends(get_gmail_db),
 ):
-    """Approve a submission: move rate from pending to main balance, increment completed count."""
+    """Approve a submission: credit balance, increment completed count, and notify user in Telegram."""
     row = gmail.execute(
-        "SELECT id, telegram_id, submission_type, status FROM submissions WHERE id = ?",
+        "SELECT id, telegram_id, submission_type, email, status FROM submissions WHERE id = ?",
         [submission_id],
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Submission not found")
-    _sub_id, telegram_id, submission_type, sub_status = row
+    _sub_id, telegram_id, submission_type, sub_email, sub_status = row
     if _safe_str(sub_status, "pending") != "pending":
         raise HTTPException(status_code=400, detail=f"Submission is already {sub_status}")
 
-    rate_key = "normal_rate" if _safe_str(submission_type, "normal") == "normal" else "two_fa_rate"
+    sub_type_str = _safe_str(submission_type, "normal")
+    rate_key = "normal_rate" if sub_type_str == "normal" else "two_fa_rate"
     rate_row = core.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [rate_key]).fetchone()
     rate = _safe_float(rate_row[0] if rate_row else None, 0.0)
 
     gmail.execute("UPDATE submissions SET status = 'approved' WHERE id = ?", [submission_id])
     gmail.commit()
 
+    tg_id = _safe_int(telegram_id)
     core.execute(
         """UPDATE users SET
             main_balance = COALESCE(main_balance, 0) + ?,
             pending_balance = CASE WHEN COALESCE(pending_balance, 0) >= ? THEN COALESCE(pending_balance, 0) - ? ELSE 0 END,
             total_completed_gmails = COALESCE(total_completed_gmails, 0) + 1
         WHERE telegram_id = ?""",
-        [rate, rate, rate, _safe_int(telegram_id)],
+        [rate, rate, rate, tg_id],
     )
     core.commit()
+
+    bal_row = core.execute("SELECT main_balance FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
+    new_balance = _safe_float(bal_row[0], 0.0) if bal_row else None
+
+    background_tasks.add_task(
+        notify_submission_approved,
+        tg_id,
+        submission_id,
+        sub_type_str,
+        _safe_str(sub_email),
+        rate,
+        new_balance,
+    )
     return MessageResponse(message=f"Submission {submission_id} approved")
 
 
 @router.post("/submissions/{submission_id}/reject", response_model=MessageResponse)
 def reject_submission(
     submission_id: int,
+    background_tasks: BackgroundTasks,
+    action: Optional[SubmissionAction] = Body(default=None),
     admin: dict = Depends(get_current_admin),
     core=Depends(get_core_db),
     gmail=Depends(get_gmail_db),
 ):
-    """Reject a submission: deduct from pending, increment strikes, check 3-strike rule."""
+    """Reject a submission: deduct pending, increment strikes, check 3-strike rule, and notify user in Telegram."""
     row = gmail.execute(
-        "SELECT id, telegram_id, submission_type, status FROM submissions WHERE id = ?",
+        "SELECT id, telegram_id, submission_type, email, status FROM submissions WHERE id = ?",
         [submission_id],
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Submission not found")
-    _sub_id, telegram_id, submission_type, sub_status = row
+    _sub_id, telegram_id, submission_type, sub_email, sub_status = row
     if _safe_str(sub_status, "pending") != "pending":
         raise HTTPException(status_code=400, detail=f"Submission is already {sub_status}")
 
-    rate_key = "normal_rate" if _safe_str(submission_type, "normal") == "normal" else "two_fa_rate"
+    sub_type_str = _safe_str(submission_type, "normal")
+    rate_key = "normal_rate" if sub_type_str == "normal" else "two_fa_rate"
     rate_row = core.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [rate_key]).fetchone()
     rate = _safe_float(rate_row[0] if rate_row else None, 0.0)
 
@@ -244,11 +272,23 @@ def reject_submission(
 
     strikes_row = core.execute("SELECT total_strikes FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
     new_strikes = _safe_int(strikes_row[0], 0) if strikes_row else 0
-    if new_strikes > 0 and new_strikes % 3 == 0:
+    is_blocked = new_strikes > 0 and new_strikes % 3 == 0
+    if is_blocked:
         block_until = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
         core.execute("UPDATE users SET block_until = ? WHERE telegram_id = ?", [block_until, tg_id])
         core.commit()
 
+    reason = action.reason if action else None
+    background_tasks.add_task(
+        notify_submission_rejected,
+        tg_id,
+        submission_id,
+        sub_type_str,
+        _safe_str(sub_email),
+        new_strikes,
+        is_blocked,
+        reason,
+    )
     return MessageResponse(message=f"Submission {submission_id} rejected. User strikes: {new_strikes}")
 
 
@@ -285,22 +325,46 @@ def list_withdrawals(
 
 
 @router.post("/withdrawals/{withdrawal_id}/approve", response_model=MessageResponse)
-def approve_withdrawal(withdrawal_id: int, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
-    """Approve a withdrawal."""
-    row = db.execute("SELECT id, status FROM withdrawals WHERE id = ?", [withdrawal_id]).fetchone()
+def approve_withdrawal(
+    withdrawal_id: int,
+    background_tasks: BackgroundTasks,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
+    """Approve a withdrawal and notify the user in Telegram."""
+    row = db.execute(
+        "SELECT id, telegram_id, method, wallet_or_number, amount, status FROM withdrawals WHERE id = ?",
+        [withdrawal_id],
+    ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Withdrawal not found")
-    if _safe_str(row[1]) != "pending":
-        raise HTTPException(status_code=400, detail=f"Withdrawal is already {row[1]}")
+    _w_id, telegram_id, method, wallet, amount, w_status = row
+    if _safe_str(w_status) != "pending":
+        raise HTTPException(status_code=400, detail=f"Withdrawal is already {w_status}")
 
     db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", [withdrawal_id])
     db.commit()
+
+    background_tasks.add_task(
+        notify_withdrawal_approved,
+        _safe_int(telegram_id),
+        withdrawal_id,
+        _safe_str(method),
+        _safe_str(wallet),
+        _safe_float(amount),
+    )
     return MessageResponse(message=f"Withdrawal {withdrawal_id} approved")
 
 
 @router.post("/withdrawals/{withdrawal_id}/reject", response_model=MessageResponse)
-def reject_withdrawal(withdrawal_id: int, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
-    """Reject a withdrawal and refund amount to user's main_balance."""
+def reject_withdrawal(
+    withdrawal_id: int,
+    background_tasks: BackgroundTasks,
+    action: Optional[WithdrawalAction] = Body(default=None),
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
+    """Reject a withdrawal, refund amount to user's main_balance, and notify user in Telegram."""
     row = db.execute(
         "SELECT id, telegram_id, amount, status FROM withdrawals WHERE id = ?", [withdrawal_id],
     ).fetchone()
@@ -310,13 +374,27 @@ def reject_withdrawal(withdrawal_id: int, admin: dict = Depends(get_current_admi
     if _safe_str(w_status) != "pending":
         raise HTTPException(status_code=400, detail=f"Withdrawal is already {w_status}")
 
+    tg_id = _safe_int(telegram_id)
     refund = _safe_float(amount)
     db.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", [withdrawal_id])
     db.execute(
         "UPDATE users SET main_balance = COALESCE(main_balance, 0) + ? WHERE telegram_id = ?",
-        [refund, _safe_int(telegram_id)],
+        [refund, tg_id],
     )
     db.commit()
+
+    bal_row = db.execute("SELECT main_balance FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
+    new_balance = _safe_float(bal_row[0], 0.0) if bal_row else None
+
+    reason = action.reason if action else None
+    background_tasks.add_task(
+        notify_withdrawal_rejected,
+        tg_id,
+        withdrawal_id,
+        refund,
+        new_balance,
+        reason,
+    )
     return MessageResponse(message=f"Withdrawal {withdrawal_id} rejected. ${refund:.2f} refunded to user.")
 
 
@@ -347,13 +425,20 @@ def list_users(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)
 
 
 @router.post("/users/{telegram_id}/ban", response_model=MessageResponse)
-def ban_user(telegram_id: int, action: UserBanAction, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
-    """Ban or unban a user."""
+def ban_user(
+    telegram_id: int,
+    action: UserBanAction,
+    background_tasks: BackgroundTasks,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
+    """Ban or unban a user and notify them in Telegram."""
     row = db.execute("SELECT telegram_id FROM users WHERE telegram_id = ?", [telegram_id]).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
     db.execute("UPDATE users SET is_banned = ? WHERE telegram_id = ?", [1 if action.ban else 0, telegram_id])
     db.commit()
+    background_tasks.add_task(notify_ban_status, telegram_id, action.ban, action.reason)
     return MessageResponse(message=f"User {telegram_id} {'banned' if action.ban else 'unbanned'}")
 
 

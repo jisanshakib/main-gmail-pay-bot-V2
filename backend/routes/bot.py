@@ -4,6 +4,7 @@ Called by the Telegram bot to register users, assign persistent recovery-email t
 """
 
 import random
+import re
 import secrets
 import string
 from datetime import datetime, timezone
@@ -68,14 +69,20 @@ def _generate_password(length: int = 12) -> str:
     return "".join(chars)
 
 
+def _sanitize_gmail_local_part(raw: str) -> str:
+    """Keep only lowercase ASCII letters and digits — never allow dots ('.') in generated Gmail usernames."""
+    return re.sub(r"[^a-z0-9]", "", (raw or "").lower())
+
+
 def _generate_gmail_credentials(gmail_db) -> tuple[str, str, str, str]:
-    """Generate a unique suggested (first_name, last_name, email, password) for a new Gmail account."""
+    """Generate a unique suggested (first_name, last_name, email, password) for a new Gmail account.
+    Generated Gmail usernames NEVER contain dots ('.') before '@gmail.com'."""
     for _ in range(20):
         first = secrets.choice(_FIRST_NAMES)
         last = secrets.choice(_LAST_NAMES)
         num = secrets.randbelow(9000) + 1000
-        sep = secrets.choice([".", ""])
-        email = f"{first}{sep}{last}{num}@gmail.com"
+        local_part = _sanitize_gmail_local_part(f"{first}{last}{num}")
+        email = f"{local_part}@gmail.com"
         exists = gmail_db.execute(
             "SELECT 1 FROM submissions WHERE LOWER(email) = LOWER(?)",
             [email],
@@ -83,11 +90,12 @@ def _generate_gmail_credentials(gmail_db) -> tuple[str, str, str, str]:
         if not exists:
             return first.capitalize(), last.capitalize(), email, _generate_password()
 
-    # Fallback with random hex suffix
+    # Fallback with random hex suffix (also strictly dot-free)
     suffix = secrets.token_hex(4)
     first = secrets.choice(_FIRST_NAMES)
     last = secrets.choice(_LAST_NAMES)
-    return first.capitalize(), last.capitalize(), f"{first}.{last}.{suffix}@gmail.com", _generate_password()
+    local_part = _sanitize_gmail_local_part(f"{first}{last}{suffix}")
+    return first.capitalize(), last.capitalize(), f"{local_part}@gmail.com", _generate_password()
 
 
 @router.post("/register-user", response_model=UserResponse)

@@ -3,7 +3,7 @@ Administrative operations API endpoints (Settings, Balance Adjustment, Admin CRU
 Unified permissions: both 'owner' and 'admin' roles have equal operational access.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from ..auth import get_current_admin, hash_password, verify_password
 from ..database import get_core_db
@@ -14,6 +14,7 @@ from ..models import (
     BotSettingsBulkUpdate,
     MessageResponse,
 )
+from ..notifier import notify_balance_adjusted
 
 router = APIRouter(prefix="/api/owner", tags=["owner"])
 
@@ -45,8 +46,13 @@ def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_cur
 
 
 @router.post("/balance-adjust", response_model=MessageResponse)
-def adjust_balance(adjustment: BalanceAdjustment, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
-    """Adjust a user's main_balance. Verifies the logged-in admin/owner password."""
+def adjust_balance(
+    adjustment: BalanceAdjustment,
+    background_tasks: BackgroundTasks,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
+    """Adjust a user's main_balance and notify the user in Telegram. Verifies logged-in admin/owner password."""
     supplied_password = adjustment.password or adjustment.owner_password or ""
     if not supplied_password:
         raise HTTPException(status_code=400, detail="Account password is required to confirm balance adjustment")
@@ -87,6 +93,13 @@ def adjust_balance(adjustment: BalanceAdjustment, admin: dict = Depends(get_curr
 
     db.execute("UPDATE users SET main_balance = ? WHERE telegram_id = ?", [new_balance, adjustment.telegram_id])
     db.commit()
+    background_tasks.add_task(
+        notify_balance_adjusted,
+        adjustment.telegram_id,
+        adjustment.amount,
+        new_balance,
+        adjustment.reason,
+    )
     return MessageResponse(message=f"Balance adjusted by {adjustment.amount:+.2f}. New balance: ${new_balance:.2f}")
 
 
