@@ -251,7 +251,9 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
         )
         gmail.commit()
     except Exception as e:
-        if "UNIQUE" in str(e).upper():
+        gmail.rollback()
+        err_up = str(e).upper()
+        if getattr(e, "pgcode", None) == "23505" or "UNIQUE" in err_up or "DUPLICATE KEY" in err_up:
             raise HTTPException(status_code=409, detail="This email has already been submitted")
         raise
 

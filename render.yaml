@@ -1,27 +1,27 @@
 services:
   - type: web
-    name: gmail-bot-api
+    name: gmail-bot-system
     runtime: python
     plan: free
-    buildCommand: pip install -r backend/requirements.txt && pip install -r bot/requirements.txt
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
     startCommand: python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
-      - key: TURSO_CORE_DB_URL
-        sync: false
-      - key: TURSO_CORE_DB_TOKEN
-        sync: false
-      - key: TURSO_GMAIL_DB_URL
-        sync: false
-      - key: TURSO_GMAIL_DB_TOKEN
+      - key: DATABASE_URL
         sync: false
       - key: BOT_TOKEN
         sync: false
-      - key: WEBHOOK_URL
-        sync: false
       - key: SECRET_KEY
         generateValue: true
-      - key: ENCRYPTION_SECRET
+      - key: WEBHOOK_SECRET
         generateValue: true
+      - key: WEBHOOK_URL
+        sync: false
+      - key: INITIAL_OWNER_USERNAME
+        sync: false
+      - key: INITIAL_OWNER_PASSWORD
+        sync: false
+      - key: CORS_ORIGINS
+        value: "*"
       - key: PYTHON_VERSION
-        value: "3.11"
+        value: "3.11.9"

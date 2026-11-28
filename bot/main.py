@@ -1,6 +1,7 @@
 """
 Telegram Bot entrypoint — Aiogram 3.x
-Supports both webhook and long-polling modes.
+Can run embedded inside FastAPI on Render (recommended via backend.main:app)
+or standalone in webhook / long-polling mode (python -m bot.main).
 """
 
 from __future__ import annotations
@@ -50,7 +51,11 @@ async def _on_startup(bot: Bot) -> None:
     logger.info("Bot starting up...")
     await api.start()
     if settings.use_webhook:
-        await bot.set_webhook(settings.WEBHOOK_URL, drop_pending_updates=True)
+        await bot.set_webhook(
+            settings.WEBHOOK_URL,
+            secret_token=settings.WEBHOOK_SECRET or None,
+            drop_pending_updates=True,
+        )
         logger.info("Webhook set: %s", settings.WEBHOOK_URL)
 
 
@@ -63,6 +68,9 @@ async def _on_shutdown(bot: Bot) -> None:
 
 async def run_polling() -> None:
     """Start the bot in long-polling mode."""
+    if not settings.BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is required.")
+
     bot = Bot(
         token=settings.BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -76,7 +84,10 @@ async def run_polling() -> None:
 
 
 async def run_webhook() -> None:
-    """Start the bot in webhook mode with aiohttp health-check server."""
+    """Start the bot standalone in webhook mode with aiohttp health-check server."""
+    if not settings.BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is required.")
+
     bot = Bot(
         token=settings.BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -85,7 +96,6 @@ async def run_webhook() -> None:
     dp.startup.register(_on_startup)
     dp.shutdown.register(_on_shutdown)
 
-    # aiohttp app for webhook + health check
     app = web.Application()
 
     async def health(request: web.Request) -> web.Response:
@@ -93,7 +103,10 @@ async def run_webhook() -> None:
 
     async def webhook_handler(request: web.Request) -> web.Response:
         from aiogram.types import Update
-        import json
+
+        if settings.WEBHOOK_SECRET:
+            if request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != settings.WEBHOOK_SECRET:
+                return web.Response(status=403, text="forbidden")
 
         body = await request.json()
         update = Update.model_validate(body, context={"bot": bot})
@@ -103,7 +116,6 @@ async def run_webhook() -> None:
     app.router.add_get("/health", health)
     app.router.add_post("/webhook", webhook_handler)
 
-    # Lifecycle
     async def on_startup_app(_app: web.Application) -> None:
         await _on_startup(bot)
 
@@ -114,13 +126,12 @@ async def run_webhook() -> None:
     app.on_startup.append(on_startup_app)
     app.on_shutdown.append(on_shutdown_app)
 
-    logger.info("Starting webhook mode on %s:%d", settings.WEBHOOK_HOST, settings.WEBHOOK_PORT)
+    logger.info("Starting standalone webhook mode on %s:%d", settings.WEBHOOK_HOST, settings.WEBHOOK_PORT)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, settings.WEBHOOK_HOST, settings.WEBHOOK_PORT)
     await site.start()
 
-    # Keep running
     try:
         await asyncio.Event().wait()
     finally:

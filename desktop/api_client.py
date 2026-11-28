@@ -26,12 +26,12 @@ class ApiClient:
     """Synchronous HTTP client wrapping the backend REST API.
     Designed to be called from QThread workers so the UI stays responsive."""
 
-    def __init__(self, server_url: str = "https://localhost:8000"):
+    def __init__(self, server_url: str = "https://gmail-bot-system.onrender.com"):
         self.server_url = server_url.rstrip("/")
         self.token: Optional[str] = None
         self.session = requests.Session()
         self.session.headers.update({"Content-Type": "application/json"})
-        self.timeout = 15  # seconds
+        self.timeout = 45  # seconds (accommodates Render free-tier cold starts)
 
     # ------------------------------------------------------------------ auth
     def _auth_headers(self) -> dict:
@@ -66,7 +66,10 @@ class ApiClient:
                 "Check the server URL and your network connection."
             )
         except requests.Timeout:
-            raise ApiError("Request timed out. The server may be overloaded.")
+            raise ApiError(
+                "Request timed out. If the Render service is waking from sleep, "
+                "please wait a few seconds and try again."
+            )
         except requests.RequestException as exc:
             raise ApiError(f"Network error: {exc}")
 
@@ -123,6 +126,10 @@ class ApiClient:
 
     def set_server_url(self, url: str):
         self.server_url = url.rstrip("/")
+
+    def health_check(self) -> dict:
+        """Ping Render backend /health endpoint (verifies API + Supabase DB)."""
+        return self._request("GET", "/health")
 
     # ----------------------------------------------------------- dashboard
     def get_dashboard_stats(self) -> dict:

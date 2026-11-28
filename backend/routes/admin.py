@@ -144,6 +144,7 @@ def list_submissions(
             )
         return results
     except Exception:
+        gmail.rollback()
         # Fallback query in case a legacy table somehow lacks optional columns
         fallback_query = (
             "SELECT id, telegram_id, submission_type, email, password, "
@@ -403,7 +404,7 @@ def upload_recovery_emails(
     admin: dict = Depends(get_current_admin),
     db=Depends(get_gmail_db),
 ):
-    """Add or bulk-upload persistent recovery Gmail addresses."""
+    """Add or bulk-upload persistent recovery Gmail addresses (PostgreSQL-safe ON CONFLICT)."""
     ensure_gmail_schema(db)
     now = datetime.now(timezone.utc).isoformat()
     added = 0
@@ -413,19 +414,17 @@ def upload_recovery_emails(
         if not email or "@" not in email:
             skipped += 1
             continue
-        try:
-            db.execute(
-                "INSERT INTO recovery_emails (email, is_active, usage_count, created_at) VALUES (?, 1, 0, ?)",
-                [email, now],
-            )
+        cur = db.execute(
+            "INSERT INTO recovery_emails (email, is_active, usage_count, created_at) "
+            "VALUES (?, 1, 0, ?) ON CONFLICT (email) DO NOTHING",
+            [email, now],
+        )
+        if getattr(cur, "rowcount", 0) and cur.rowcount > 0:
             added += 1
-        except Exception as e:
-            if "UNIQUE" in str(e).upper():
-                # Re-activate if it already existed and was paused
-                db.execute("UPDATE recovery_emails SET is_active = 1 WHERE LOWER(email) = ?", [email])
-                skipped += 1
-            else:
-                raise
+        else:
+            # Re-activate if it already existed and was paused
+            db.execute("UPDATE recovery_emails SET is_active = 1 WHERE LOWER(email) = ?", [email])
+            skipped += 1
     db.commit()
     return MessageResponse(message=f"Added {added} recovery email(s), skipped {skipped} duplicate/invalid")
 
@@ -505,22 +504,20 @@ def list_gmail_pool(assigned: Optional[bool] = Query(None), admin: dict = Depend
 
 @router.post("/gmail-pool/upload", response_model=MessageResponse)
 def upload_gmail_pool(bulk: GmailPoolBulkUpload, admin: dict = Depends(get_current_admin), db=Depends(get_gmail_db)):
-    """Bulk upload legacy gmail credentials to the pool."""
+    """Bulk upload legacy gmail credentials to the pool (PostgreSQL-safe ON CONFLICT)."""
     ensure_gmail_schema(db)
     added = 0
     skipped = 0
     for entry in bulk.entries:
-        try:
-            db.execute(
-                "INSERT INTO gmail_pool (email, password, recovery_email) VALUES (?, ?, ?)",
-                [entry.email, entry.password, entry.recovery_email],
-            )
+        cur = db.execute(
+            "INSERT INTO gmail_pool (email, password, recovery_email) VALUES (?, ?, ?) "
+            "ON CONFLICT (email) DO NOTHING",
+            [entry.email, entry.password, entry.recovery_email],
+        )
+        if getattr(cur, "rowcount", 0) and cur.rowcount > 0:
             added += 1
-        except Exception as e:
-            if "UNIQUE" in str(e).upper():
-                skipped += 1
-            else:
-                raise
+        else:
+            skipped += 1
     db.commit()
     return MessageResponse(message=f"Added {added} gmail(s), skipped {skipped} duplicate(s)")
 

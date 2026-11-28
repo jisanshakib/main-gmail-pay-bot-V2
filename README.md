@@ -1,98 +1,54 @@
 # Gmail Bot System
 
-A production-ready Gmail account management system with a Telegram bot interface, FastAPI backend, dual Turso SQLite databases, and a PyQt6 Windows desktop admin panel.
+A Gmail account task management system with an embedded Aiogram 3 Telegram bot, FastAPI backend deployed on **Render**, persistent **Supabase (PostgreSQL)** database, and a PyQt6 Windows desktop admin panel.
 
 ## Architecture
 
 ```
-┌──────────────┐     ┌──────────────────┐     ┌─────────────────┐
-│  Telegram    │     │   FastAPI         │     │  Turso SQLite   │
-│  Bot (User)  │────▶│   Backend API     │────▶│  (Edge DBs)     │
-│  Aiogram 3   │     │   Render/Railway  │     │  core_db        │
-└──────────────┘     │                   │     │  gmail_db       │
-                     │   /api/bot/*      │     └─────────────────┘
-┌──────────────┐     │   /api/admin/*    │
-│  Desktop App │────▶│   /api/owner/*    │
-│  PyQt6       │     │                   │
-│  (Admin/Own) │     └──────────────────┘
-└──────────────┘
+┌──────────────┐     ┌──────────────────────────┐     ┌───────────────────────┐
+│  Telegram    │────▶│  Render Web Service      │────▶│  Supabase PostgreSQL  │
+│  Users       │     │  FastAPI + Aiogram 3 Bot │     │  (DATABASE_URL)       │
+└──────────────┘     │                          │     │                       │
+                     │  /webhook (Telegram)     │     │  users, admins,       │
+┌──────────────┐     │  /health                 │     │  bot_settings,        │
+│  Desktop App │────▶│  /api/bot/*              │     │  withdrawals,         │
+│  PyQt6       │     │  /api/admin/*            │     │  recovery_emails,     │
+│  (Admin/Own) │     │  /api/owner/*            │     │  submissions          │
+└──────────────┘     └──────────────────────────┘     └───────────────────────┘
 ```
 
 ## Components
 
-### 1. Backend API (`backend/`)
-- **FastAPI** REST API with JWT authentication
-- Dual Turso SQLite database connections (core_db + gmail_db)
-- Routes: bot-facing, admin, owner-only
-- Business logic: 3-strike rule, anti-duplicate, withdrawal refunds
+1. **Unified Render Service (`backend/` + `bot/`)**:
+   - Single FastAPI process (`python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT`) hosts both the REST API and the Telegram bot `/webhook`.
+   - Zero local file storage (100% safe for Render's ephemeral filesystem).
+   - Automatic schema creation and migrations on startup.
+2. **Supabase PostgreSQL (`DATABASE_URL`)**:
+   - Stores all persistent data: users, admins/roles, bot settings (including `min_withdrawal`), withdrawals, persistent recovery Gmail addresses (`recovery_emails`), and submissions.
+   - Automatically enables `sslmode=require` and TCP keepalives for Supabase pooler connections.
+3. **Desktop Admin Panel (`desktop-app/` & `desktop/`)**:
+   - PyQt6 dark-theme admin panel with unified Admin & Owner permissions, persistent Recovery Emails management, Minimum Withdrawal limit control, one-click clipboard copy, and Render `/health` connection testing.
 
-### 2. Telegram Bot (`bot/`)
-- **Aiogram 3.x** with FSM for multi-step flows
-- Dynamic landing page from bot_settings
-- Task assignment, submission, withdrawal workflows
-- Ban/strike middleware
+## Deploying on Render + Supabase
 
-### 3. Desktop Admin Panel (`desktop/`)
-- **PyQt6** Windows application with dark theme
-- Role-based UI (admin vs owner)
-- Submissions review (Normal & 2FA tabs)
-- User management, Gmail pool, withdrawals, settings
-
-## Setup
-
-### Prerequisites
-- Python 3.11+
-- Turso account with two databases created
-- Telegram Bot Token from @BotFather
-
-### Environment Variables
-Copy `.env.example` to `.env` and fill in your values.
-
-### Backend
-```bash
-cd backend
-pip install -r requirements.txt
-uvicorn main:app --reload
-```
-
-### Telegram Bot
-```bash
-cd bot
-pip install -r requirements.txt
-python main.py
-```
-
-### Desktop App
-```bash
-cd desktop
-pip install -r requirements.txt
-python main.py
-```
-
-## Deployment (Render)
-
-1. Push to GitHub
-2. Connect repo to Render
-3. Use `render.yaml` for auto-configuration
-4. Set environment variables in Render dashboard
-5. Set webhook URL to `https://your-app.onrender.com/webhook`
-
-## Database Schema
-
-### core_db
-- `users` — Telegram users with balances and stats
-- `admins` — Admin/owner accounts with bcrypt passwords
-- `bot_settings` — Key-value configuration
-- `withdrawals` — Withdrawal requests and status
-
-### gmail_db
-- `gmail_pool` — Unassigned generated credentials
-- `submissions` — User-submitted accounts with review status
-
-## Business Rules
-
-1. **3-Strike Rule**: Every 3rd rejected submission triggers a 24-hour block
-2. **Anti-Duplicate**: Unique email constraints prevent re-submission
-3. **Withdrawal Refund**: Rejected withdrawals auto-refund to main_balance
-4. **Owner Password Guard**: Balance adjustments require owner password verification
-5. **Separated Queues**: Normal and 2FA submissions managed in separate tabs
+1. **Create a Supabase project** and copy the **Connection Pooler URI** (Session or Transaction pooler — IPv4 compatible with Render):
+   ```
+   postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require
+   ```
+2. **Deploy `gmail-bot-system` on Render** (using `render.yaml` Blueprint or a Python Web Service):
+   - **Build Command**: `pip install --upgrade pip && pip install -r requirements.txt`
+   - **Start Command**: `python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
+   - **Health Check Path**: `/health`
+3. **Set Environment Variables in Render**:
+   - `DATABASE_URL` — Supabase PostgreSQL connection URI
+   - `BOT_TOKEN` — Telegram Bot token from `@BotFather`
+   - `SECRET_KEY` — Strong random JWT secret
+   - `WEBHOOK_SECRET` — Random secret token for Telegram webhook verification (optional, recommended)
+   - `WEBHOOK_URL` — Optional (`https://<your-service>.onrender.com/webhook`; auto-derived from Render's `RENDER_EXTERNAL_URL` if left blank)
+   - `INITIAL_OWNER_USERNAME` & `INITIAL_OWNER_PASSWORD` — Optional; auto-creates your first owner login on first boot
+4. **Connect the Desktop App**:
+   - Edit `.env` next to `GmailBotAdmin.exe` (or enter the URL on the Login screen):
+     ```
+     SERVER_URL=https://<your-service>.onrender.com
+     ```
+   - Click **🔌 Test** on the Login window to verify Render API + Supabase DB health, then sign in.

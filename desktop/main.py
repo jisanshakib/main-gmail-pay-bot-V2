@@ -1,12 +1,34 @@
 """
 Gmail Bot Admin Panel — Application Entrypoint.
+Loads Render backend SERVER_URL from .env (next to script or compiled .exe).
 """
 
+import os
 import sys
 import traceback
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QIcon
+
+
+def get_base_path() -> str:
+    if getattr(sys, "frozen", False):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_config_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+try:
+    from dotenv import load_dotenv
+    env_path = os.path.join(get_config_dir(), ".env")
+    if os.path.exists(env_path):
+        load_dotenv(env_path)
+except ImportError:
+    pass
 
 from api_client import ApiClient
 from login import LoginWindow
@@ -29,10 +51,8 @@ def global_exception_handler(exc_type, exc_value, exc_tb):
 
 
 def main():
-    # Set up global exception handler
     sys.excepthook = global_exception_handler
 
-    # High-DPI support
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -41,14 +61,15 @@ def main():
     app.setApplicationName("Gmail Bot Admin")
     app.setOrganizationName("GmailBotAdmin")
     app.setOrganizationDomain("gmailbot.local")
-
-    # Apply dark theme
     app.setStyleSheet(DARK_THEME)
 
-    # Create API client
-    api_client = ApiClient()
+    default_url = (
+        os.environ.get("SERVER_URL")
+        or os.environ.get("RENDER_API_URL")
+        or "https://gmail-bot-system.onrender.com"
+    ).strip()
+    api_client = ApiClient(server_url=default_url)
 
-    # Show login window
     login = LoginWindow(api_client)
     login.show()
 

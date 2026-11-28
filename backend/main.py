@@ -1,60 +1,206 @@
 """
-FastAPI application entrypoint.
-Mounts all routers, configures CORS, lifespan, and error handlers.
+FastAPI application entrypoint — Render + Supabase PostgreSQL ready.
+Hosts both the REST API (/api/bot/*, /api/admin/*, /api/owner/*, /health)
+and the embedded Aiogram 3 Telegram Bot (/webhook on Render, or polling locally).
+No local filesystem storage is used; all persistent state lives in Supabase PostgreSQL.
 """
 
+from __future__ import annotations
+
+import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
+from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from .database import init_databases
-from .routes import admin, bot, owner
-
 load_dotenv()
+
+from .database import _get_core_db, close_pool, init_databases
+from .routes import admin, bot as bot_routes, owner
+
+logger = logging.getLogger(__name__)
+
+# Embedded Telegram bot state (populated when BOT_TOKEN is configured)
+_tg_bot = None
+_tg_dp = None
+_tg_polling_task: Optional[asyncio.Task] = None
+_tg_mode: str = "disabled"
+
+
+def _resolve_webhook_url() -> str:
+    explicit = os.getenv("WEBHOOK_URL", "").strip()
+    if explicit:
+        return explicit
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if render_url:
+        return f"{render_url.rstrip('/')}/webhook"
+    return ""
+
+
+async def _start_embedded_bot() -> None:
+    global _tg_bot, _tg_dp, _tg_polling_task, _tg_mode
+
+    if os.getenv("DISABLE_EMBEDDED_BOT", "").strip().lower() in ("1", "true", "yes"):
+        _tg_mode = "disabled"
+        return
+
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        logger.info("[BOT] BOT_TOKEN not set — running backend API only.")
+        _tg_mode = "disabled"
+        return
+
+    from aiogram import Bot
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.enums import ParseMode
+
+    from bot.api_client import api as bot_api
+    from bot.main import _build_dispatcher
+
+    # Point bot HTTP client to local loopback inside the Render container unless explicitly overridden
+    port = os.getenv("PORT", "8000").strip() or "8000"
+    api_base = os.getenv("API_BASE_URL", "").strip() or f"http://127.0.0.1:{port}"
+    bot_api._base = api_base.rstrip("/")
+    await bot_api.start()
+
+    _tg_bot = Bot(
+        token=token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    _tg_dp = _build_dispatcher()
+
+    webhook_url = _resolve_webhook_url()
+    webhook_secret = os.getenv("WEBHOOK_SECRET", "").strip() or None
+
+    if webhook_url:
+        try:
+            await _tg_bot.set_webhook(
+                url=webhook_url,
+                secret_token=webhook_secret,
+                drop_pending_updates=True,
+            )
+            _tg_mode = "webhook"
+            logger.info("[BOT] Telegram webhook configured: %s", webhook_url)
+        except Exception as exc:
+            _tg_mode = "webhook_error"
+            logger.error("[BOT] Failed to set Telegram webhook (%s): %s", webhook_url, exc)
+    else:
+        _tg_mode = "polling"
+        _tg_polling_task = asyncio.create_task(
+            _tg_dp.start_polling(_tg_bot, allowed_updates=_tg_dp.resolve_used_update_types())
+        )
+        logger.info("[BOT] Telegram bot started in long-polling mode.")
+
+
+async def _stop_embedded_bot() -> None:
+    global _tg_bot, _tg_dp, _tg_polling_task
+
+    if _tg_polling_task is not None:
+        _tg_polling_task.cancel()
+        try:
+            await _tg_polling_task
+        except asyncio.CancelledError:
+            pass
+        _tg_polling_task = None
+
+    if _tg_bot is not None:
+        try:
+            from bot.api_client import api as bot_api
+            await bot_api.close()
+        except Exception:
+            pass
+        try:
+            await _tg_bot.session.close()
+        except Exception:
+            pass
+        _tg_bot = None
+        _tg_dp = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize databases on startup."""
+    """Initialize Supabase PostgreSQL and start embedded Telegram bot on startup."""
     init_databases()
-    yield
+    await _start_embedded_bot()
+    try:
+        yield
+    finally:
+        await _stop_embedded_bot()
+        close_pool()
 
 
 app = FastAPI(
     title="Gmail Bot System API",
-    description="Backend API for the Gmail Bot System — bot endpoints, admin panel, and owner operations.",
-    version="1.0.0",
+    description="Backend API & Telegram Bot webhook service backed by Supabase PostgreSQL on Render.",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
-# CORS — allow desktop app and local dev
+# CORS — allow desktop app and admin tools
+cors_raw = os.getenv("CORS_ORIGINS", "*").strip() or "*"
+allow_origins = ["*"] if cors_raw == "*" else [o.strip() for o in cors_raw.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
-    allow_credentials=True,
+    allow_origins=allow_origins,
+    allow_credentials=(allow_origins != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # Mount routers
-app.include_router(bot.router)
+app.include_router(bot_routes.router)
 app.include_router(admin.router)
 app.include_router(owner.router)
 
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint for Render/Railway."""
-    return {"status": "ok"}
+    """Health check endpoint for Render & desktop app connection verification."""
+    db_status = "ok"
+    try:
+        db = _get_core_db()
+        try:
+            db.execute("SELECT 1").fetchone()
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.error("[HEALTH] Database check failed: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "database": str(exc), "bot": _tg_mode},
+        )
+    return {"status": "ok", "database": db_status, "bot": _tg_mode}
+
+
+@app.post("/webhook")
+async def telegram_webhook(request: Request):
+    """Receive Telegram Bot updates via Render HTTPS webhook."""
+    if _tg_bot is None or _tg_dp is None:
+        raise HTTPException(status_code=503, detail="Telegram bot is not enabled on this server.")
+
+    expected_secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    if expected_secret:
+        received_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if received_secret != expected_secret:
+            raise HTTPException(status_code=403, detail="Invalid webhook secret token")
+
+    from aiogram.types import Update
+
+    body = await request.json()
+    update = Update.model_validate(body, context={"bot": _tg_bot})
+    await _tg_dp.feed_update(bot=_tg_bot, update=update)
+    return {"ok": True}
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Catch-all error handler."""
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
     return JSONResponse(
         status_code=500,
         content={"detail": f"Internal server error: {str(exc)}"},
