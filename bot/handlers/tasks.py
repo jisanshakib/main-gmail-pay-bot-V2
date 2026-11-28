@@ -1,5 +1,9 @@
 """
 Localized Task assignment (persistent recovery Gmail + generated credentials) and submission flow with FSM.
+- Clean generated Gmail task card (no manual email prompt or Cancel button clutter).
+- Inline confirmation button ('✅ সবকিছু ঠিক থাকলে কনফার্ম করুন' / '✅ Confirm If Everything Is Ready')
+  leading to a certainty confirmation step showing the Gmail and reward in both USD ($) & BDT (৳),
+  plus a clear 5-strike auto-ban warning at the bottom.
 - Single editable task message: every step edits the SAME task panel in place (safe against
   'message is not modified' or expired-message edit failures).
 - Auto-delete on completion: once submitted, the task panel is deleted automatically and ONE
@@ -20,30 +24,106 @@ from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import InlineKeyboardMarkup, Message, CallbackQuery
 
 from bot.api_client import api, APIError
-from bot.i18n import BTN_GET_TASK, get_user_lang, tr
+from bot.i18n import (
+    BTN_GET_TASK,
+    format_rate,
+    format_usd_bdt,
+    get_user_lang,
+    parse_bdt_rate,
+    tr,
+)
 from bot.keyboards import (
-    cancel_keyboard,
-    confirm_keyboard,
     main_menu_keyboard,
     submission_type_keyboard,
-    use_assigned_credentials_keyboard,
-    use_assigned_password_keyboard,
+    task_final_confirm_keyboard,
+    task_ready_confirm_keyboard,
 )
 
 logger = logging.getLogger(__name__)
 router = Router(name="tasks")
 
+_BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+
 
 class SubmissionFSM(StatesGroup):
     choosing_type = State()
-    waiting_email = State()
-    waiting_password = State()
+    reviewing_task = State()
     waiting_2fa_key = State()
     confirming = State()
 
 
 def _esc(val: object) -> str:
     return html.escape("" if val is None else str(val))
+
+
+def _to_bn_digits(val: int | str) -> str:
+    return str(val).translate(_BN_DIGITS)
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        return float(val) if val not in (None, "") else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_strike_limit(settings_map: dict | None, default: int = 5) -> int:
+    if not isinstance(settings_map, dict):
+        return default
+    raw = settings_map.get("strike_limit")
+    try:
+        n = int(float(raw)) if raw not in (None, "") else default
+        return n if n >= 1 else default
+    except (ValueError, TypeError):
+        return default
+
+
+async def _fetch_task_settings() -> dict:
+    try:
+        res = await api.get_settings()
+        return res if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+
+def _strike_warning_note(lang: str, strike_limit: int = 5) -> str:
+    bn_limit = _to_bn_digits(strike_limit)
+    return tr(
+        lang,
+        f"⚠️ <b>Warning:</b> Submitting a wrong/invalid email gives 1 strike, and "
+        f"{strike_limit} consecutive strikes will automatically ban your account.",
+        f"⚠️ <b>সতর্কবার্তা:</b> ১টি ভুল ইমেইল দিলে ১টি স্ট্রাইক পাবেন এবং "
+        f"{bn_limit}টি স্ট্রাইক হলে অ্যাকাউন্ট স্বয়ংক্রিয়ভাবে ব্যান হয়ে যাবে।",
+    )
+
+
+def _format_clean_task_card(data: dict, lang: str, strike_limit: int = 5) -> str:
+    """Build the clean generated Gmail task card without manual email prompt or Cancel clutter."""
+    sub_type = str(data.get("submission_type") or "normal").upper()
+    email = _esc(data.get("assigned_email") or data.get("email") or "")
+    password = _esc(data.get("assigned_password") or data.get("password") or "")
+    recovery = _esc(data.get("recovery_email") or "")
+
+    lines = [
+        tr(
+            lang,
+            f"📋 <b>Gmail Task — {sub_type} Submission</b>\n",
+            f"📋 <b>জিমেইল কাজ — {sub_type} সাবমিশন</b>\n",
+        ),
+        tr(lang, f"📧 <b>Gmail:</b> <code>{email}</code>", f"📧 <b>জিমেইল:</b> <code>{email}</code>"),
+        tr(lang, f"🔑 <b>Password:</b> <code>{password}</code>", f"🔑 <b>পাসওয়ার্ড:</b> <code>{password}</code>"),
+        tr(lang, f"🔄 <b>Recovery Email:</b> <code>{recovery}</code>", f"🔄 <b>রিকভারি ইমেইল:</b> <code>{recovery}</code>"),
+    ]
+    if sub_type == "2FA":
+        lines.append(
+            tr(
+                lang,
+                "\n🔐 After creating the account with 2FA enabled, send the <b>2FA Secret Key</b> below:",
+                "\n🔐 2FA চালু করে অ্যাকাউন্ট তৈরি করার পর নিচে <b>2FA সিক্রেট কী</b> পাঠান:",
+            )
+        )
+    lines.append(f"\n{_strike_warning_note(lang, strike_limit)}")
+    return "\n".join(lines)
 
 
 # ── Single Editable Task Panel Helpers ───────────────────────────────────────
@@ -120,45 +200,6 @@ async def _delete_task_panel(
             logger.debug("Could not delete task panel (chat=%s, msg=%s): %s", chat_id, msg_id, exc)
 
 
-def _format_task_header(data: dict, lang: str) -> str:
-    """Compact task credentials reminder kept inside the editable panel during steps."""
-    lines = []
-    sub_type = (data.get("submission_type") or "").upper()
-    if sub_type:
-        lines.append(
-            tr(
-                lang,
-                f"📋 <b>Gmail Task — {sub_type} Submission</b>",
-                f"📋 <b>জিমেইল কাজ — {sub_type} সাবমিশন</b>",
-            )
-        )
-    if data.get("assigned_email"):
-        lines.append(
-            tr(
-                lang,
-                f"📧 <b>Suggested Gmail:</b> <code>{_esc(data['assigned_email'])}</code>",
-                f"📧 <b>জিমেইল:</b> <code>{_esc(data['assigned_email'])}</code>",
-            )
-        )
-    if data.get("assigned_password"):
-        lines.append(
-            tr(
-                lang,
-                f"🔑 <b>Suggested Password:</b> <code>{_esc(data['assigned_password'])}</code>",
-                f"🔑 <b>পাসওয়ার্ড:</b> <code>{_esc(data['assigned_password'])}</code>",
-            )
-        )
-    if data.get("recovery_email"):
-        lines.append(
-            tr(
-                lang,
-                f"🔄 <b>Recovery Email:</b> <code>{_esc(data['recovery_email'])}</code>",
-                f"🔄 <b>রিকভারি ইমেইল:</b> <code>{_esc(data['recovery_email'])}</code>",
-            )
-        )
-    return "\n".join(lines)
-
-
 async def _cancel(event: Message | CallbackQuery, state: FSMContext) -> None:
     tg_id = event.from_user.id  # type: ignore[union-attr]
     lang = await get_user_lang(tg_id)
@@ -169,7 +210,7 @@ async def _cancel(event: Message | CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     target = event if isinstance(event, Message) else event.message
     await target.answer(  # type: ignore[union-attr]
-        tr(lang, "❌ Task cancelled. Returning to menu.", "❌ কাজ বাতিল করা হয়েছে। মূল মেনুতে ফিরে যাওয়া হচ্ছে।"),
+        tr(lang, "❌ Operation cancelled. Returning to menu.", "❌ বাতিল করা হয়েছে। মূল মেনুতে ফিরে যাওয়া হচ্ছে।"),
         parse_mode="HTML",
         reply_markup=main_menu_keyboard(lang),
     )
@@ -209,6 +250,9 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
         await state.clear()
         return
 
+    bot_settings = await _fetch_task_settings()
+    strike_limit = _safe_strike_limit(bot_settings, 5)
+
     first_name = result.get("first_name") or ""
     last_name = result.get("last_name") or ""
     email = result.get("email", "")
@@ -221,34 +265,24 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
         lines.append(
             tr(
                 lang,
-                f"👤 <b>Suggested Name:</b> <code>{_esc(full_name)}</code>",
+                f"👤 <b>Name:</b> <code>{_esc(full_name)}</code>",
                 f"👤 <b>নাম:</b> <code>{_esc(full_name)}</code>",
             )
         )
     lines.extend([
-        tr(lang, f"📧 <b>Suggested Gmail:</b> <code>{_esc(email)}</code>", f"📧 <b>জিমেইল:</b> <code>{_esc(email)}</code>"),
-        tr(lang, f"🔑 <b>Suggested Password:</b> <code>{_esc(password)}</code>", f"🔑 <b>পাসওয়ার্ড:</b> <code>{_esc(password)}</code>"),
+        tr(lang, f"📧 <b>Gmail:</b> <code>{_esc(email)}</code>", f"📧 <b>জিমেইল:</b> <code>{_esc(email)}</code>"),
+        tr(lang, f"🔑 <b>Password:</b> <code>{_esc(password)}</code>", f"🔑 <b>পাসওয়ার্ড:</b> <code>{_esc(password)}</code>"),
         tr(
             lang,
-            f"🔄 <b>Recovery Email (Required):</b> <code>{_esc(recovery)}</code>\n",
-            f"🔄 <b>রিকভারি ইমেইল (আবশ্যক):</b> <code>{_esc(recovery)}</code>\n",
-        ),
-        tr(lang, "📌 <b>Instructions:</b>", "📌 <b>নির্দেশনা:</b>"),
-        tr(
-            lang,
-            "1️⃣ Create a new Gmail account using the recovery email above.",
-            "1️⃣ উপরের রিকভারি ইমেইল ব্যবহার করে একটি নতুন জিমেইল অ্যাকাউন্ট তৈরি করুন।",
+            f"🔄 <b>Recovery Email:</b> <code>{_esc(recovery)}</code>\n",
+            f"🔄 <b>রিকভারি ইমেইল:</b> <code>{_esc(recovery)}</code>\n",
         ),
         tr(
             lang,
-            "2️⃣ Tap any <code>code</code> value above to copy it quickly.",
-            "2️⃣ কপি করতে উপরের যেকোনো <code>কোড</code> লেখায় ট্যাপ করুন।",
+            "Choose submission type below (tap any <code>code</code> to copy):",
+            "নিচ থেকে সাবমিশনের ধরন বেছে নিন (কপি করতে <code>কোড</code>-এ ট্যাপ করুন):",
         ),
-        tr(
-            lang,
-            "3️⃣ Once created, choose <b>Submit Normal</b> or <b>Submit 2FA</b> below:",
-            "3️⃣ তৈরি শেষ হলে নিচ থেকে <b>নরমাল সাবমিট</b> বা <b>2FA সাবমিট</b> বেছে নিন:",
-        ),
+        f"\n{_strike_warning_note(lang, strike_limit)}",
     ])
 
     await state.update_data(
@@ -256,6 +290,8 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
         task_message_id=wait_msg.message_id,
         assigned_email=email,
         assigned_password=password,
+        email=email,
+        password=password,
         recovery_email=recovery,
     )
     await _edit_task_panel(
@@ -268,238 +304,71 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
     await state.set_state(SubmissionFSM.choosing_type)
 
 
-# ── Submission type chosen (edits SAME task panel in place) ─────────────────
+# ── Submission type chosen (edits SAME task panel into clean Gmail task card) ─
 
 @router.callback_query(SubmissionFSM.choosing_type, F.data.startswith("submit_type:"))
 async def cb_submission_type(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     lang = await get_user_lang(callback.from_user.id)
     sub_type = callback.data.split(":")[1]  # type: ignore[union-attr]
-    await state.update_data(submission_type=sub_type)
 
     data = await state.get_data()
-    header = _format_task_header(data, lang)
-    assigned_email = data.get("assigned_email")
-    assigned_password = data.get("assigned_password")
-
-    if assigned_email and assigned_password:
-        prompt = tr(
-            lang,
-            f"{header}\n\n"
-            "📧 Send the <b>Gmail address</b> you created\n"
-            f"(or tap below to use <code>{_esc(assigned_email)}</code> with the generated password):",
-            f"{header}\n\n"
-            "📧 আপনি যে <b>জিমেইল ঠিকানা</b> তৈরি করেছেন তা পাঠান\n"
-            f"(অথবা নিচের বাটনে ট্যাপ করে <code>{_esc(assigned_email)}</code> ও দেওয়া পাসওয়ার্ড ব্যবহার করুন):",
-        )
-        kb = use_assigned_credentials_keyboard(lang)
-    else:
-        prompt = tr(
-            lang,
-            f"{header}\n\n📧 Please send the <b>email address</b> of the completed account:",
-            f"{header}\n\n📧 সম্পন্ন করা অ্যাকাউন্টের <b>ইমেইল ঠিকানা</b> পাঠান:",
-        )
-        kb = cancel_keyboard(lang)
-
-    await _edit_task_panel(
-        callback.bot,  # type: ignore[arg-type]
-        state,
-        prompt,
-        reply_markup=kb,
-        callback_message=callback.message,  # type: ignore[arg-type]
+    await state.update_data(
+        submission_type=sub_type,
+        email=data.get("assigned_email") or data.get("email") or "",
+        password=data.get("assigned_password") or data.get("password") or "",
     )
-    await state.set_state(SubmissionFSM.waiting_email)
+
+    bot_settings = await _fetch_task_settings()
+    strike_limit = _safe_strike_limit(bot_settings, 5)
+    updated_data = await state.get_data()
+    card_text = _format_clean_task_card(updated_data, lang, strike_limit=strike_limit)
+
+    if sub_type == "2fa":
+        await _edit_task_panel(
+            callback.bot,  # type: ignore[arg-type]
+            state,
+            card_text,
+            reply_markup=None,
+            callback_message=callback.message,  # type: ignore[arg-type]
+        )
+        await state.set_state(SubmissionFSM.waiting_2fa_key)
+    else:
+        await _edit_task_panel(
+            callback.bot,  # type: ignore[arg-type]
+            state,
+            card_text,
+            reply_markup=task_ready_confirm_keyboard(lang),
+            callback_message=callback.message,  # type: ignore[arg-type]
+        )
+        await state.set_state(SubmissionFSM.reviewing_task)
 
 
-# ── Quick-use assigned credentials (edits SAME task panel in place) ─────────
+# ── Inline "Confirm If Everything Is Ready" -> Certainty & Reward Step ──────
 
-@router.callback_query(SubmissionFSM.waiting_email, F.data == "sub_use_assigned:both")
-async def cb_use_assigned_both(callback: CallbackQuery, state: FSMContext) -> None:
+@router.callback_query(SubmissionFSM.reviewing_task, F.data == "sub_ready:confirm")
+async def cb_ready_confirm(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     lang = await get_user_lang(callback.from_user.id)
-    data = await state.get_data()
-    email = data.get("assigned_email", "")
-    password = data.get("assigned_password", "")
-    if not email or not password:
-        await _edit_task_panel(
-            callback.bot,  # type: ignore[arg-type]
-            state,
-            tr(lang, "⚠️ Generated credentials not found. Please type the email address:", "⚠️ তথ্য পাওয়া যায়নি। অনুগ্রহ করে ইমেইল লিখুন:"),
-            reply_markup=cancel_keyboard(lang),
-            callback_message=callback.message,  # type: ignore[arg-type]
-        )
-        return
-
-    await state.update_data(email=email, password=password)
-    if data.get("submission_type") == "2fa":
-        header = _format_task_header(await state.get_data(), lang)
-        await _edit_task_panel(
-            callback.bot,  # type: ignore[arg-type]
-            state,
-            tr(
-                lang,
-                f"{header}\n\n🔐 Now send the <b>2FA secret key</b>:",
-                f"{header}\n\n🔐 এখন <b>2FA সিক্রেট কী</b> পাঠান:",
-            ),
-            reply_markup=cancel_keyboard(lang),
-            callback_message=callback.message,  # type: ignore[arg-type]
-        )
-        await state.set_state(SubmissionFSM.waiting_2fa_key)
-    else:
-        await _show_confirmation(callback.bot, state, lang, callback_message=callback.message)  # type: ignore[arg-type]
+    await _show_confirmation(callback.bot, state, lang, callback_message=callback.message)  # type: ignore[arg-type]
 
 
-@router.callback_query(SubmissionFSM.waiting_password, F.data == "sub_use_assigned:password")
-async def cb_use_assigned_password(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    lang = await get_user_lang(callback.from_user.id)
-    data = await state.get_data()
-    password = data.get("assigned_password", "")
-    if not password:
-        await _edit_task_panel(
-            callback.bot,  # type: ignore[arg-type]
-            state,
-            tr(lang, "⚠️ Generated password not found. Please type the password:", "⚠️ পাসওয়ার্ড পাওয়া যায়নি। অনুগ্রহ করে পাসওয়ার্ড লিখুন:"),
-            reply_markup=cancel_keyboard(lang),
-            callback_message=callback.message,  # type: ignore[arg-type]
-        )
-        return
-
-    await state.update_data(password=password)
-    if data.get("submission_type") == "2fa":
-        header = _format_task_header(await state.get_data(), lang)
-        await _edit_task_panel(
-            callback.bot,  # type: ignore[arg-type]
-            state,
-            tr(
-                lang,
-                f"{header}\n\n🔐 Now send the <b>2FA secret key</b>:",
-                f"{header}\n\n🔐 এখন <b>2FA সিক্রেট কী</b> পাঠান:",
-            ),
-            reply_markup=cancel_keyboard(lang),
-            callback_message=callback.message,  # type: ignore[arg-type]
-        )
-        await state.set_state(SubmissionFSM.waiting_2fa_key)
-    else:
-        await _show_confirmation(callback.bot, state, lang, callback_message=callback.message)  # type: ignore[arg-type]
-
-
-# ── Email input (edits SAME task panel in place) ────────────────────────────
-
-@router.message(SubmissionFSM.waiting_email)
-async def fsm_email(message: Message, state: FSMContext) -> None:
-    lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
-    email = message.text.strip().lower() if message.text else ""
-    data = await state.get_data()
-    header = _format_task_header(data, lang)
-
-    if not email or "@" not in email or "." not in email.split("@")[-1]:
-        kb = use_assigned_credentials_keyboard(lang) if (data.get("assigned_email") and data.get("assigned_password")) else cancel_keyboard(lang)
-        await _edit_task_panel(
-            message.bot,  # type: ignore[arg-type]
-            state,
-            tr(
-                lang,
-                f"{header}\n\n⚠️ That doesn't look like a valid email address. Please try again:",
-                f"{header}\n\n⚠️ এটি সঠিক ইমেইল ঠিকানা নয়। অনুগ্রহ করে আবার লিখুন:",
-            ),
-            reply_markup=kb,
-            fallback_chat_id=message.chat.id,
-        )
-        return
-
-    await state.update_data(email=email)
-    data = await state.get_data()
-    if data.get("assigned_password"):
-        prompt = tr(
-            lang,
-            f"{header}\n📧 <b>Selected Email:</b> <code>{_esc(email)}</code>\n\n"
-            "🔑 Now send the <b>password</b> (or tap below to use the generated password):",
-            f"{header}\n📧 <b>নির্বাচিত ইমেইল:</b> <code>{_esc(email)}</code>\n\n"
-            "🔑 এখন <b>পাসওয়ার্ড</b> পাঠান (অথবা নিচের বাটনে ট্যাপ করে দেওয়া পাসওয়ার্ড ব্যবহার করুন):",
-        )
-        kb = use_assigned_password_keyboard(lang)
-    else:
-        prompt = tr(
-            lang,
-            f"{header}\n📧 <b>Selected Email:</b> <code>{_esc(email)}</code>\n\n"
-            "🔑 Now send the <b>password</b>:",
-            f"{header}\n📧 <b>নির্বাচিত ইমেইল:</b> <code>{_esc(email)}</code>\n\n"
-            "🔑 এখন <b>পাসওয়ার্ড</b> পাঠান:",
-        )
-        kb = cancel_keyboard(lang)
-
-    await _edit_task_panel(
-        message.bot,  # type: ignore[arg-type]
-        state,
-        prompt,
-        reply_markup=kb,
-        fallback_chat_id=message.chat.id,
-    )
-    await state.set_state(SubmissionFSM.waiting_password)
-
-
-# ── Password input (edits SAME task panel in place) ─────────────────────────
-
-@router.message(SubmissionFSM.waiting_password)
-async def fsm_password(message: Message, state: FSMContext) -> None:
-    lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
-    password = message.text.strip() if message.text else ""
-    data = await state.get_data()
-    header = _format_task_header(data, lang)
-
-    if not password:
-        kb = use_assigned_password_keyboard(lang) if data.get("assigned_password") else cancel_keyboard(lang)
-        await _edit_task_panel(
-            message.bot,  # type: ignore[arg-type]
-            state,
-            tr(
-                lang,
-                f"{header}\n\n⚠️ Password cannot be empty. Please try again:",
-                f"{header}\n\n⚠️ পাসওয়ার্ড খালি রাখা যাবে না। অনুগ্রহ করে আবার লিখুন:",
-            ),
-            reply_markup=kb,
-            fallback_chat_id=message.chat.id,
-        )
-        return
-
-    await state.update_data(password=password)
-    if data.get("submission_type") == "2fa":
-        await _edit_task_panel(
-            message.bot,  # type: ignore[arg-type]
-            state,
-            tr(
-                lang,
-                f"{header}\n\n🔐 Now send the <b>2FA secret key</b>:",
-                f"{header}\n\n🔐 এখন <b>2FA সিক্রেট কী</b> পাঠান:",
-            ),
-            reply_markup=cancel_keyboard(lang),
-            fallback_chat_id=message.chat.id,
-        )
-        await state.set_state(SubmissionFSM.waiting_2fa_key)
-    else:
-        await _show_confirmation(message.bot, state, lang, fallback_chat_id=message.chat.id)  # type: ignore[arg-type]
-
-
-# ── 2FA key input (edits SAME task panel in place) ──────────────────────────
+# ── 2FA key input (edits SAME task panel into Certainty & Reward Step) ──────
 
 @router.message(SubmissionFSM.waiting_2fa_key)
 async def fsm_2fa_key(message: Message, state: FSMContext) -> None:
     lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
     key = message.text.strip() if message.text else ""
-    data = await state.get_data()
-    header = _format_task_header(data, lang)
-
     if not key:
+        bot_settings = await _fetch_task_settings()
+        strike_limit = _safe_strike_limit(bot_settings, 5)
+        data = await state.get_data()
+        card_text = _format_clean_task_card(data, lang, strike_limit=strike_limit)
         await _edit_task_panel(
             message.bot,  # type: ignore[arg-type]
             state,
-            tr(
-                lang,
-                f"{header}\n\n⚠️ 2FA secret key cannot be empty. Please try again:",
-                f"{header}\n\n⚠️ 2FA সিক্রেট কী খালি রাখা যাবে না। অনুগ্রহ করে আবার লিখুন:",
-            ),
-            reply_markup=cancel_keyboard(lang),
+            f"{card_text}\n\n" + tr(lang, "⚠️ 2FA secret key cannot be empty. Please send it:", "⚠️ 2FA সিক্রেট কী খালি রাখা যাবে না। অনুগ্রহ করে পাঠান:"),
+            reply_markup=None,
             fallback_chat_id=message.chat.id,
         )
         return
@@ -508,7 +377,7 @@ async def fsm_2fa_key(message: Message, state: FSMContext) -> None:
     await _show_confirmation(message.bot, state, lang, fallback_chat_id=message.chat.id)  # type: ignore[arg-type]
 
 
-# ── Confirmation (edits SAME task panel in place) ───────────────────────────
+# ── Confirmation Step: Gmail + Certainty Check + USD & BDT Reward + Warning ─
 
 async def _show_confirmation(
     bot: Bot,
@@ -518,23 +387,40 @@ async def _show_confirmation(
     callback_message: Optional[Message] = None,
 ) -> None:
     data = await state.get_data()
-    sub_type = str(data.get("submission_type", "normal")).upper()
+    sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
+    sub_type = sub_type_raw.upper()
+
+    bot_settings = await _fetch_task_settings()
+    bdt_rate = parse_bdt_rate(bot_settings)
+    strike_limit = _safe_strike_limit(bot_settings, 5)
+
+    default_reward = 0.50 if sub_type_raw == "2fa" else 0.30
+    reward_key = "two_fa_rate" if sub_type_raw == "2fa" else "normal_rate"
+    reward_usd = _safe_float(bot_settings.get(reward_key), default_reward)
+    reward_display = format_usd_bdt(reward_usd, bdt_rate)
+    rate_display = format_rate(bdt_rate)
+
+    email = _esc(data.get("email") or data.get("assigned_email") or "")
+    password = _esc(data.get("password") or data.get("assigned_password") or "")
+    recovery = _esc(data.get("recovery_email") or "")
+
     lines = [
         tr(
             lang,
-            f"📝 <b>Submission Confirmation ({sub_type})</b>\n",
-            f"📝 <b>সাবমিশন নিশ্চিতকরণ ({sub_type})</b>\n",
+            f"✅ <b>Final Confirmation ({sub_type})</b>\n",
+            f"✅ <b>চূড়ান্ত নিশ্চিতকরণ ({sub_type})</b>\n",
         ),
-        tr(lang, f"📧 <b>Email:</b> <code>{_esc(data.get('email'))}</code>", f"📧 <b>ইমেইল:</b> <code>{_esc(data.get('email'))}</code>"),
-        tr(lang, f"🔑 <b>Password:</b> <code>{_esc(data.get('password'))}</code>", f"🔑 <b>পাসওয়ার্ড:</b> <code>{_esc(data.get('password'))}</code>"),
+        tr(
+            lang,
+            "Are you sure this Gmail account is created accurately with the recovery email set?\n",
+            "আপনি কি নিশ্চিত যে উপরের রিকভারি ইমেইল দিয়ে এই জিমেইল অ্যাকাউন্টটি সঠিকভাবে তৈরি করা হয়েছে?\n",
+        ),
+        tr(lang, f"📧 <b>Gmail:</b> <code>{email}</code>", f"📧 <b>জিমেইল:</b> <code>{email}</code>"),
+        tr(lang, f"🔑 <b>Password:</b> <code>{password}</code>", f"🔑 <b>পাসওয়ার্ড:</b> <code>{password}</code>"),
     ]
-    if data.get("recovery_email"):
+    if recovery:
         lines.append(
-            tr(
-                lang,
-                f"🔄 <b>Recovery Email:</b> <code>{_esc(data['recovery_email'])}</code>",
-                f"🔄 <b>রিকভারি ইমেইল:</b> <code>{_esc(data['recovery_email'])}</code>",
-            )
+            tr(lang, f"🔄 <b>Recovery Email:</b> <code>{recovery}</code>", f"🔄 <b>রিকভারি ইমেইল:</b> <code>{recovery}</code>")
         )
     if data.get("secret_key_2fa"):
         lines.append(
@@ -544,17 +430,43 @@ async def _show_confirmation(
                 f"🔐 <b>2FA কী:</b> <code>{_esc(data['secret_key_2fa'])}</code>",
             )
         )
-    lines.append(tr(lang, "\nPlease confirm or edit:", "\nঅনুগ্রহ করে নিশ্চিত করুন বা পরিবর্তন করুন:"))
+    lines.extend([
+        tr(
+            lang,
+            f"\n💰 <b>Reward:</b> <b>{reward_display}</b> <i>($1 = {rate_display})</i>",
+            f"\n💰 <b>পুরস্কার:</b> <b>{reward_display}</b> <i>($1 = {rate_display})</i>",
+        ),
+        f"\n{_strike_warning_note(lang, strike_limit)}",
+    ])
 
+    await state.update_data(reward_display=reward_display)
     await _edit_task_panel(
         bot,
         state,
         "\n".join(lines),
-        reply_markup=confirm_keyboard("sub_confirm", lang),
+        reply_markup=task_final_confirm_keyboard(lang, allow_edit_2fa=(sub_type_raw == "2fa")),
         fallback_chat_id=fallback_chat_id,
         callback_message=callback_message,
     )
     await state.set_state(SubmissionFSM.confirming)
+
+
+@router.callback_query(SubmissionFSM.confirming, F.data == "sub_confirm:edit_2fa")
+async def cb_edit_2fa_key(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    lang = await get_user_lang(callback.from_user.id)
+    bot_settings = await _fetch_task_settings()
+    strike_limit = _safe_strike_limit(bot_settings, 5)
+    data = await state.get_data()
+    card_text = _format_clean_task_card(data, lang, strike_limit=strike_limit)
+    await _edit_task_panel(
+        callback.bot,  # type: ignore[arg-type]
+        state,
+        card_text,
+        reply_markup=None,
+        callback_message=callback.message,  # type: ignore[arg-type]
+    )
+    await state.set_state(SubmissionFSM.waiting_2fa_key)
 
 
 @router.callback_query(SubmissionFSM.confirming, F.data == "sub_confirm:yes")
@@ -563,8 +475,11 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
     tg_id = callback.from_user.id
     lang = await get_user_lang(tg_id)
     data = await state.get_data()
-    submitted_email = str(data.get("email") or "").strip()
-    sub_type_label = str(data.get("submission_type") or "normal").upper()
+    submitted_email = str(data.get("email") or data.get("assigned_email") or "").strip()
+    submitted_password = str(data.get("password") or data.get("assigned_password") or "").strip()
+    sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
+    sub_type_label = sub_type_raw.upper()
+    reward_display = str(data.get("reward_display") or "").strip()
 
     # Disable buttons in place while submitting
     await _edit_task_panel(
@@ -578,9 +493,9 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
     try:
         await api.submit_account(
             telegram_id=tg_id,
-            submission_type=data["submission_type"],
+            submission_type=sub_type_raw,
             email=submitted_email,
-            password=data["password"],
+            password=submitted_password,
             recovery_email=data.get("recovery_email"),
             secret_key_2fa=data.get("secret_key_2fa"),
         )
@@ -615,19 +530,24 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
 
     # 2. Send ONE separate standalone confirmation message naming the specific Gmail address
+    reward_line_en = f"💰 <b>Pending Reward:</b> <b>{reward_display}</b>\n" if reward_display else ""
+    reward_line_bn = f"💰 <b>পেন্ডিং পুরস্কার:</b> <b>{reward_display}</b>\n" if reward_display else ""
+
     confirm_msg = tr(
         lang,
         "✅ <b>Submission Received!</b>\n\n"
         f"📧 <b>Gmail:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
+        f"{reward_line_en}"
         "📌 <b>Status:</b> Pending admin review\n\n"
         "Your work for this Gmail account has been taken and recorded.\n"
-        "You'll be notified and credited once an admin reviews it. 🎉\n\n"
+        "You'll be notified and credited once an admin approves it. 🎉\n\n"
         "💡 Tap <b>📋 Get Task</b> anytime to create another Gmail right away!",
         "✅ <b>সাবমিশন গ্রহণ করা হয়েছে!</b>\n\n"
         f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
+        f"{reward_line_bn}"
         "📌 <b>অবস্থা:</b> অ্যাডমিন রিভিউয়ের জন্য পেন্ডিং\n\n"
         "এই জিমেইল অ্যাকাউন্টের জন্য আপনার কাজ সফলভাবে গ্রহণ করা হয়েছে।\n"
-        "অ্যাডমিন রিভিউ সম্পন্ন হলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
+        "অ্যাডমিন অনুমোদন করলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
         "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করুন!",
     )
     await callback.bot.send_message(  # type: ignore[union-attr]
@@ -638,29 +558,7 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
 
-@router.callback_query(SubmissionFSM.confirming, F.data == "sub_confirm:edit")
-async def cb_edit_submit(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    lang = await get_user_lang(callback.from_user.id)
-    data = await state.get_data()
-    header = _format_task_header(data, lang)
-    kb = use_assigned_credentials_keyboard(lang) if (data.get("assigned_email") and data.get("assigned_password")) else cancel_keyboard(lang)
-
-    await _edit_task_panel(
-        callback.bot,  # type: ignore[arg-type]
-        state,
-        tr(
-            lang,
-            f"{header}\n\n📧 Please re-enter the <b>email address</b>:",
-            f"{header}\n\n📧 অনুগ্রহ করে <b>ইমেইল ঠিকানা</b> আবার লিখুন:",
-        ),
-        reply_markup=kb,
-        callback_message=callback.message,  # type: ignore[arg-type]
-    )
-    await state.set_state(SubmissionFSM.waiting_email)
-
-
-# ── Cancel handler (all states) ─────────────────────────────────────────────
+# ── Cancel handler (preserved for other flows / legacy inline buttons) ──────
 
 @router.callback_query(F.data == "cancel")
 async def cb_cancel(callback: CallbackQuery, state: FSMContext) -> None:

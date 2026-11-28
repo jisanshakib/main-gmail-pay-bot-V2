@@ -42,7 +42,7 @@ def language_selection_keyboard(show_back: bool = False, lang: str = "en") -> In
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ── Submission type selection ────────────────────────────────────────────────
+# ── Submission type & clean task confirmation keyboards ──────────────────────
 
 def submission_type_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -57,37 +57,54 @@ def submission_type_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
                     callback_data="submit_type:2fa",
                 ),
             ],
-            [InlineKeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল"), callback_data="cancel")],
         ]
     )
+
+
+def task_ready_confirm_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Clean single inline confirmation button on the generated Gmail task card."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=tr(
+                        lang,
+                        "✅ Confirm If Everything Is Ready",
+                        "✅ সবকিছু ঠিক থাকলে কনফার্ম করুন",
+                    ),
+                    callback_data="sub_ready:confirm",
+                )
+            ],
+        ]
+    )
+
+
+def task_final_confirm_keyboard(lang: str = "en", allow_edit_2fa: bool = False) -> InlineKeyboardMarkup:
+    """Final certainty-check confirmation keyboard (no Cancel clutter)."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=tr(lang, "✅ Confirm & Submit", "✅ নিশ্চিত ও সাবমিট করুন"),
+                callback_data="sub_confirm:yes",
+            )
+        ]
+    ]
+    if allow_edit_2fa:
+        rows.append([
+            InlineKeyboardButton(
+                text=tr(lang, "✏️ Change 2FA Key", "✏️ 2FA কী পরিবর্তন করুন"),
+                callback_data="sub_confirm:edit_2fa",
+            )
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def use_assigned_credentials_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "✅ Use Generated Email & Password", "✅ দেওয়া ইমেইল ও পাসওয়ার্ড ব্যবহার করুন"),
-                    callback_data="sub_use_assigned:both",
-                )
-            ],
-            [InlineKeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল"), callback_data="cancel")],
-        ]
-    )
+    return task_ready_confirm_keyboard(lang)
 
 
 def use_assigned_password_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "🔑 Use Generated Password", "🔑 দেওয়া পাসওয়ার্ড ব্যবহার করুন"),
-                    callback_data="sub_use_assigned:password",
-                )
-            ],
-            [InlineKeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল"), callback_data="cancel")],
-        ]
-    )
+    return task_ready_confirm_keyboard(lang)
 
 
 # ── Withdrawal method selection ─────────────────────────────────────────────
