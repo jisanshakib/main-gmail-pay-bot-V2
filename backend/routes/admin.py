@@ -1,0 +1,642 @@
+"""
+Admin panel API endpoints.
+Protected by JWT authentication. Admins and Owners have unified operational rights.
+"""
+
+import csv
+import io
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+
+from ..auth import create_access_token, get_current_admin, verify_password
+from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
+from ..models import (
+    AdminLogin,
+    BotSettingsBulkUpdate,
+    DashboardStats,
+    ExportRequest,
+    GmailPoolBulkUpload,
+    GmailPoolResponse,
+    MessageResponse,
+    RecoveryEmailBulkUpload,
+    RecoveryEmailResponse,
+    RecoveryEmailToggle,
+    SubmissionResponse,
+    TokenResponse,
+    UserBanAction,
+    UserResponse,
+    WithdrawalResponse,
+)
+
+router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return default if val is None else int(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        if val is None or str(val).strip() == "":
+            return default
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_str(val, default: str = "") -> str:
+    return default if val is None else str(val)
+
+
+def _safe_opt_str(val) -> Optional[str]:
+    return None if val is None else str(val)
+
+
+def _exec(conn, query: str, params: list | None = None):
+    if params:
+        return conn.execute(query, params)
+    return conn.execute(query)
+
+
+def _count(conn, query: str, params: list | None = None) -> int:
+    row = _exec(conn, query, params).fetchone()
+    return _safe_int(row[0], 0) if row else 0
+
+
+@router.post("/login", response_model=TokenResponse)
+def admin_login(creds: AdminLogin, db=Depends(get_core_db)):
+    """Authenticate admin/owner and return JWT along with account identity."""
+    row = db.execute(
+        "SELECT id, username, password_hash, role FROM admins WHERE username = ?",
+        [creds.username],
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    admin_id, username, password_hash, role = row
+    if not verify_password(creds.password, password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    token = create_access_token(data={"sub": str(admin_id), "username": username, "role": role})
+    return TokenResponse(
+        access_token=token,
+        id=int(admin_id),
+        username=str(username),
+        role=str(role),
+    )
+
+
+# ── Submissions ──────────────────────────────────────────────────────────────
+
+@router.get("/submissions", response_model=list[SubmissionResponse])
+def list_submissions(
+    type: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    admin: dict = Depends(get_current_admin),
+    gmail=Depends(get_gmail_db),
+):
+    """List submissions with optional type and status filters. Defensive against schema/null issues."""
+    ensure_gmail_schema(gmail)
+
+    sub_type = (type or "").strip().lower()
+    sub_status = (status or "").strip().lower()
+
+    where_clauses = ["1=1"]
+    params: list = []
+    if sub_type and sub_type != "all":
+        where_clauses.append("LOWER(COALESCE(submission_type, 'normal')) = ?")
+        params.append(sub_type)
+    if sub_status and sub_status != "all":
+        where_clauses.append("LOWER(COALESCE(status, 'pending')) = ?")
+        params.append(sub_status)
+
+    where_sql = " AND ".join(where_clauses)
+    query = (
+        "SELECT id, telegram_id, submission_type, email, password, "
+        "recovery_email, secret_key_2fa, status, exported, submitted_at "
+        f"FROM submissions WHERE {where_sql} "
+        "ORDER BY COALESCE(submitted_at, '') DESC, id DESC"
+    )
+
+    try:
+        rows = _exec(gmail, query, params).fetchall() or []
+        results: list[SubmissionResponse] = []
+        for r in rows:
+            results.append(
+                SubmissionResponse(
+                    id=_safe_int(r[0]),
+                    telegram_id=_safe_int(r[1]),
+                    submission_type=_safe_str(r[2], "normal"),
+                    email=_safe_str(r[3], ""),
+                    password=_safe_str(r[4], ""),
+                    recovery_email=_safe_opt_str(r[5]),
+                    secret_key_2fa=_safe_opt_str(r[6]),
+                    status=_safe_str(r[7], "pending"),
+                    exported=bool(r[8]) if r[8] is not None else False,
+                    submitted_at=_safe_opt_str(r[9]),
+                )
+            )
+        return results
+    except Exception:
+        # Fallback query in case a legacy table somehow lacks optional columns
+        fallback_query = (
+            "SELECT id, telegram_id, submission_type, email, password, "
+            "secret_key_2fa, status, submitted_at "
+            f"FROM submissions WHERE {where_sql} "
+            "ORDER BY COALESCE(submitted_at, '') DESC, id DESC"
+        )
+        rows = _exec(gmail, fallback_query, params).fetchall() or []
+        return [
+            SubmissionResponse(
+                id=_safe_int(r[0]),
+                telegram_id=_safe_int(r[1]),
+                submission_type=_safe_str(r[2], "normal"),
+                email=_safe_str(r[3], ""),
+                password=_safe_str(r[4], ""),
+                recovery_email=None,
+                secret_key_2fa=_safe_opt_str(r[5]),
+                status=_safe_str(r[6], "pending"),
+                exported=False,
+                submitted_at=_safe_opt_str(r[7]),
+            )
+            for r in rows
+        ]
+
+
+@router.post("/submissions/{submission_id}/approve", response_model=MessageResponse)
+def approve_submission(
+    submission_id: int,
+    admin: dict = Depends(get_current_admin),
+    core=Depends(get_core_db),
+    gmail=Depends(get_gmail_db),
+):
+    """Approve a submission: move rate from pending to main balance, increment completed count."""
+    row = gmail.execute(
+        "SELECT id, telegram_id, submission_type, status FROM submissions WHERE id = ?",
+        [submission_id],
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    _sub_id, telegram_id, submission_type, sub_status = row
+    if _safe_str(sub_status, "pending") != "pending":
+        raise HTTPException(status_code=400, detail=f"Submission is already {sub_status}")
+
+    rate_key = "normal_rate" if _safe_str(submission_type, "normal") == "normal" else "two_fa_rate"
+    rate_row = core.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [rate_key]).fetchone()
+    rate = _safe_float(rate_row[0] if rate_row else None, 0.0)
+
+    gmail.execute("UPDATE submissions SET status = 'approved' WHERE id = ?", [submission_id])
+    gmail.commit()
+
+    core.execute(
+        """UPDATE users SET
+            main_balance = COALESCE(main_balance, 0) + ?,
+            pending_balance = CASE WHEN COALESCE(pending_balance, 0) >= ? THEN COALESCE(pending_balance, 0) - ? ELSE 0 END,
+            total_completed_gmails = COALESCE(total_completed_gmails, 0) + 1
+        WHERE telegram_id = ?""",
+        [rate, rate, rate, _safe_int(telegram_id)],
+    )
+    core.commit()
+    return MessageResponse(message=f"Submission {submission_id} approved")
+
+
+@router.post("/submissions/{submission_id}/reject", response_model=MessageResponse)
+def reject_submission(
+    submission_id: int,
+    admin: dict = Depends(get_current_admin),
+    core=Depends(get_core_db),
+    gmail=Depends(get_gmail_db),
+):
+    """Reject a submission: deduct from pending, increment strikes, check 3-strike rule."""
+    row = gmail.execute(
+        "SELECT id, telegram_id, submission_type, status FROM submissions WHERE id = ?",
+        [submission_id],
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    _sub_id, telegram_id, submission_type, sub_status = row
+    if _safe_str(sub_status, "pending") != "pending":
+        raise HTTPException(status_code=400, detail=f"Submission is already {sub_status}")
+
+    rate_key = "normal_rate" if _safe_str(submission_type, "normal") == "normal" else "two_fa_rate"
+    rate_row = core.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [rate_key]).fetchone()
+    rate = _safe_float(rate_row[0] if rate_row else None, 0.0)
+
+    gmail.execute("UPDATE submissions SET status = 'rejected' WHERE id = ?", [submission_id])
+    gmail.commit()
+
+    tg_id = _safe_int(telegram_id)
+    core.execute(
+        """UPDATE users SET
+            total_strikes = COALESCE(total_strikes, 0) + 1,
+            pending_balance = CASE WHEN COALESCE(pending_balance, 0) >= ? THEN COALESCE(pending_balance, 0) - ? ELSE 0 END
+        WHERE telegram_id = ?""",
+        [rate, rate, tg_id],
+    )
+    core.commit()
+
+    strikes_row = core.execute("SELECT total_strikes FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
+    new_strikes = _safe_int(strikes_row[0], 0) if strikes_row else 0
+    if new_strikes > 0 and new_strikes % 3 == 0:
+        block_until = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+        core.execute("UPDATE users SET block_until = ? WHERE telegram_id = ?", [block_until, tg_id])
+        core.commit()
+
+    return MessageResponse(message=f"Submission {submission_id} rejected. User strikes: {new_strikes}")
+
+
+# ── Withdrawals ──────────────────────────────────────────────────────────────
+
+@router.get("/withdrawals", response_model=list[WithdrawalResponse])
+def list_withdrawals(
+    status: Optional[str] = Query(None),
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
+    """List withdrawals with optional status filter."""
+    w_status = (status or "").strip().lower()
+    query = "SELECT id, telegram_id, method, wallet_or_number, amount, status, requested_at FROM withdrawals"
+    params: list = []
+    if w_status and w_status != "all":
+        query += " WHERE LOWER(COALESCE(status, 'pending')) = ?"
+        params.append(w_status)
+    query += " ORDER BY COALESCE(requested_at, '') DESC, id DESC"
+
+    rows = _exec(db, query, params).fetchall() or []
+    return [
+        WithdrawalResponse(
+            id=_safe_int(r[0]),
+            telegram_id=_safe_int(r[1]),
+            method=_safe_str(r[2]),
+            wallet_or_number=_safe_str(r[3]),
+            amount=_safe_float(r[4]),
+            status=_safe_str(r[5], "pending"),
+            requested_at=_safe_opt_str(r[6]),
+        )
+        for r in rows
+    ]
+
+
+@router.post("/withdrawals/{withdrawal_id}/approve", response_model=MessageResponse)
+def approve_withdrawal(withdrawal_id: int, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
+    """Approve a withdrawal."""
+    row = db.execute("SELECT id, status FROM withdrawals WHERE id = ?", [withdrawal_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Withdrawal not found")
+    if _safe_str(row[1]) != "pending":
+        raise HTTPException(status_code=400, detail=f"Withdrawal is already {row[1]}")
+
+    db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", [withdrawal_id])
+    db.commit()
+    return MessageResponse(message=f"Withdrawal {withdrawal_id} approved")
+
+
+@router.post("/withdrawals/{withdrawal_id}/reject", response_model=MessageResponse)
+def reject_withdrawal(withdrawal_id: int, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
+    """Reject a withdrawal and refund amount to user's main_balance."""
+    row = db.execute(
+        "SELECT id, telegram_id, amount, status FROM withdrawals WHERE id = ?", [withdrawal_id],
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Withdrawal not found")
+    _w_id, telegram_id, amount, w_status = row
+    if _safe_str(w_status) != "pending":
+        raise HTTPException(status_code=400, detail=f"Withdrawal is already {w_status}")
+
+    refund = _safe_float(amount)
+    db.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = ?", [withdrawal_id])
+    db.execute(
+        "UPDATE users SET main_balance = COALESCE(main_balance, 0) + ? WHERE telegram_id = ?",
+        [refund, _safe_int(telegram_id)],
+    )
+    db.commit()
+    return MessageResponse(message=f"Withdrawal {withdrawal_id} rejected. ${refund:.2f} refunded to user.")
+
+
+# ── Users ────────────────────────────────────────────────────────────────────
+
+@router.get("/users", response_model=list[UserResponse])
+def list_users(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
+    """List all users with stats."""
+    rows = db.execute(
+        "SELECT telegram_id, username, main_balance, pending_balance, "
+        "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
+        "FROM users ORDER BY COALESCE(created_at, '') DESC"
+    ).fetchall() or []
+    return [
+        UserResponse(
+            telegram_id=_safe_int(r[0]),
+            username=_safe_opt_str(r[1]),
+            main_balance=_safe_float(r[2]),
+            pending_balance=_safe_float(r[3]),
+            total_completed_gmails=_safe_int(r[4]),
+            total_strikes=_safe_int(r[5]),
+            is_banned=bool(r[6]),
+            block_until=_safe_opt_str(r[7]),
+            created_at=_safe_opt_str(r[8]),
+        )
+        for r in rows
+    ]
+
+
+@router.post("/users/{telegram_id}/ban", response_model=MessageResponse)
+def ban_user(telegram_id: int, action: UserBanAction, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
+    """Ban or unban a user."""
+    row = db.execute("SELECT telegram_id FROM users WHERE telegram_id = ?", [telegram_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    db.execute("UPDATE users SET is_banned = ? WHERE telegram_id = ?", [1 if action.ban else 0, telegram_id])
+    db.commit()
+    return MessageResponse(message=f"User {telegram_id} {'banned' if action.ban else 'unbanned'}")
+
+
+# ── Persistent Recovery Emails ───────────────────────────────────────────────
+
+@router.get("/recovery-emails", response_model=list[RecoveryEmailResponse])
+def list_recovery_emails(
+    active: Optional[bool] = Query(None),
+    assigned: Optional[bool] = Query(None),
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """List persistently stored recovery Gmail addresses."""
+    ensure_gmail_schema(db)
+
+    query = "SELECT id, email, is_active, usage_count, last_used_at, created_at FROM recovery_emails WHERE 1=1"
+    params: list = []
+
+    if active is not None:
+        query += " AND COALESCE(is_active, 1) = ?"
+        params.append(1 if active else 0)
+    elif assigned is not None:
+        # Backward compatibility for older desktop builds passing assigned=true/false
+        if assigned:
+            query += " AND COALESCE(usage_count, 0) > 0"
+        else:
+            query += " AND COALESCE(is_active, 1) = 1"
+
+    query += " ORDER BY id DESC"
+    rows = _exec(db, query, params).fetchall() or []
+    return [
+        RecoveryEmailResponse(
+            id=_safe_int(r[0]),
+            email=_safe_str(r[1]),
+            is_active=bool(1 if r[2] is None else r[2]),
+            usage_count=_safe_int(r[3]),
+            last_used_at=_safe_opt_str(r[4]),
+            created_at=_safe_opt_str(r[5]),
+            is_assigned=_safe_int(r[3]) > 0,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/recovery-emails/upload", response_model=MessageResponse)
+def upload_recovery_emails(
+    bulk: RecoveryEmailBulkUpload,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """Add or bulk-upload persistent recovery Gmail addresses."""
+    ensure_gmail_schema(db)
+    now = datetime.now(timezone.utc).isoformat()
+    added = 0
+    skipped = 0
+    for entry in bulk.entries:
+        email = (entry.email or "").strip().lower()
+        if not email or "@" not in email:
+            skipped += 1
+            continue
+        try:
+            db.execute(
+                "INSERT INTO recovery_emails (email, is_active, usage_count, created_at) VALUES (?, 1, 0, ?)",
+                [email, now],
+            )
+            added += 1
+        except Exception as e:
+            if "UNIQUE" in str(e).upper():
+                # Re-activate if it already existed and was paused
+                db.execute("UPDATE recovery_emails SET is_active = 1 WHERE LOWER(email) = ?", [email])
+                skipped += 1
+            else:
+                raise
+    db.commit()
+    return MessageResponse(message=f"Added {added} recovery email(s), skipped {skipped} duplicate/invalid")
+
+
+@router.patch("/recovery-emails/{email_id}", response_model=RecoveryEmailResponse)
+def toggle_recovery_email(
+    email_id: int,
+    body: RecoveryEmailToggle,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """Enable or pause a persistent recovery email without deleting it."""
+    ensure_gmail_schema(db)
+    row = db.execute("SELECT id FROM recovery_emails WHERE id = ?", [email_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Recovery email not found")
+
+    db.execute("UPDATE recovery_emails SET is_active = ? WHERE id = ?", [1 if body.is_active else 0, email_id])
+    db.commit()
+
+    updated = db.execute(
+        "SELECT id, email, is_active, usage_count, last_used_at, created_at FROM recovery_emails WHERE id = ?",
+        [email_id],
+    ).fetchone()
+    return RecoveryEmailResponse(
+        id=_safe_int(updated[0]),
+        email=_safe_str(updated[1]),
+        is_active=bool(updated[2]),
+        usage_count=_safe_int(updated[3]),
+        last_used_at=_safe_opt_str(updated[4]),
+        created_at=_safe_opt_str(updated[5]),
+        is_assigned=_safe_int(updated[3]) > 0,
+    )
+
+
+@router.delete("/recovery-emails/{email_id}", response_model=MessageResponse)
+def delete_recovery_email(
+    email_id: int,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """Permanently delete a recovery email."""
+    ensure_gmail_schema(db)
+    row = db.execute("SELECT id, email FROM recovery_emails WHERE id = ?", [email_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Recovery email not found")
+    db.execute("DELETE FROM recovery_emails WHERE id = ?", [email_id])
+    db.commit()
+    return MessageResponse(message=f"Recovery email '{row[1]}' deleted")
+
+
+# ── Legacy Gmail Pool Endpoints (preserved for compatibility) ────────────────
+
+@router.get("/gmail-pool", response_model=list[GmailPoolResponse])
+def list_gmail_pool(assigned: Optional[bool] = Query(None), admin: dict = Depends(get_current_admin), db=Depends(get_gmail_db)):
+    """View legacy gmail pool with optional assigned filter."""
+    ensure_gmail_schema(db)
+    query = "SELECT id, email, password, recovery_email, is_assigned FROM gmail_pool"
+    params: list = []
+    if assigned is not None:
+        query += " WHERE is_assigned = ?"
+        params.append(1 if assigned else 0)
+    query += " ORDER BY id DESC"
+
+    rows = _exec(db, query, params).fetchall() or []
+    return [
+        GmailPoolResponse(
+            id=_safe_int(r[0]),
+            email=_safe_str(r[1]),
+            password=_safe_str(r[2]),
+            recovery_email=_safe_opt_str(r[3]),
+            is_assigned=bool(r[4]),
+        )
+        for r in rows
+    ]
+
+
+@router.post("/gmail-pool/upload", response_model=MessageResponse)
+def upload_gmail_pool(bulk: GmailPoolBulkUpload, admin: dict = Depends(get_current_admin), db=Depends(get_gmail_db)):
+    """Bulk upload legacy gmail credentials to the pool."""
+    ensure_gmail_schema(db)
+    added = 0
+    skipped = 0
+    for entry in bulk.entries:
+        try:
+            db.execute(
+                "INSERT INTO gmail_pool (email, password, recovery_email) VALUES (?, ?, ?)",
+                [entry.email, entry.password, entry.recovery_email],
+            )
+            added += 1
+        except Exception as e:
+            if "UNIQUE" in str(e).upper():
+                skipped += 1
+            else:
+                raise
+    db.commit()
+    return MessageResponse(message=f"Added {added} gmail(s), skipped {skipped} duplicate(s)")
+
+
+# ── Settings (also accessible via /api/admin/settings for all admins) ────────
+
+@router.get("/settings")
+def get_admin_settings(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
+    """Fetch all bot settings."""
+    rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
+    return {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+
+
+@router.post("/settings", response_model=MessageResponse)
+def update_admin_settings(
+    update: BotSettingsBulkUpdate,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
+    """Update bot_settings key-value pairs (accessible to all admins and owners)."""
+    numeric_non_negative = {"min_withdrawal", "normal_rate", "two_fa_rate", "ref_bonus"}
+    for setting in update.settings:
+        key = (setting.key_name or "").strip()
+        val = "" if setting.key_value is None else str(setting.key_value).strip()
+        if not key:
+            continue
+        if key in numeric_non_negative:
+            try:
+                num = float(val)
+                if num < 0:
+                    raise HTTPException(status_code=400, detail=f"{key} cannot be negative")
+                val = f"{num:.2f}"
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"{key} must be a valid number")
+        db.execute(
+            """INSERT INTO bot_settings (key_name, key_value) VALUES (?, ?)
+               ON CONFLICT(key_name) DO UPDATE SET key_value = excluded.key_value""",
+            [key, val],
+        )
+    db.commit()
+    return MessageResponse(message=f"Updated {len(update.settings)} setting(s)")
+
+
+# ── Export ───────────────────────────────────────────────────────────────────
+
+@router.post("/export")
+def export_submissions(req: ExportRequest, admin: dict = Depends(get_current_admin), gmail=Depends(get_gmail_db)):
+    """Export approved submissions as CSV by type."""
+    ensure_gmail_schema(gmail)
+    sub_type = (req.submission_type or req.type or "normal").strip().lower()
+
+    rows = gmail.execute(
+        "SELECT id, telegram_id, submission_type, email, password, recovery_email, secret_key_2fa, submitted_at "
+        "FROM submissions WHERE status = 'approved' AND LOWER(submission_type) = ? ORDER BY COALESCE(submitted_at, '') ASC",
+        [sub_type],
+    ).fetchall() or []
+
+    if not rows:
+        raise HTTPException(status_code=404, detail="No approved submissions found for export")
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    if sub_type == "2fa":
+        writer.writerow(["id", "telegram_id", "email", "password", "recovery_email", "secret_key_2fa", "submitted_at"])
+        for r in rows:
+            writer.writerow([r[0], r[1], r[3] or "", r[4] or "", r[5] or "", r[6] or "", r[7] or ""])
+    else:
+        writer.writerow(["id", "telegram_id", "email", "password", "recovery_email", "submitted_at"])
+        for r in rows:
+            writer.writerow([r[0], r[1], r[3] or "", r[4] or "", r[5] or "", r[7] or ""])
+
+    try:
+        gmail.execute(
+            "UPDATE submissions SET exported = 1 WHERE status = 'approved' AND LOWER(submission_type) = ?",
+            [sub_type],
+        )
+        gmail.commit()
+    except Exception:
+        pass
+
+    output.seek(0)
+    filename = f"submissions_{sub_type}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.csv"
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+# ── Dashboard Stats ──────────────────────────────────────────────────────────
+
+@router.get("/dashboard-stats", response_model=DashboardStats)
+def dashboard_stats(admin: dict = Depends(get_current_admin), core=Depends(get_core_db), gmail=Depends(get_gmail_db)):
+    """Get dashboard statistics."""
+    ensure_gmail_schema(gmail)
+
+    total_users = _count(core, "SELECT COUNT(*) FROM users")
+    pending_subs = _count(gmail, "SELECT COUNT(*) FROM submissions WHERE status = 'pending'")
+    pending_normal = _count(
+        gmail, "SELECT COUNT(*) FROM submissions WHERE status = 'pending' AND LOWER(submission_type) = 'normal'"
+    )
+    pending_2fa = _count(
+        gmail, "SELECT COUNT(*) FROM submissions WHERE status = 'pending' AND LOWER(submission_type) = '2fa'"
+    )
+    pending_withdrawals = _count(core, "SELECT COUNT(*) FROM withdrawals WHERE status = 'pending'")
+    recovery_total = _count(gmail, "SELECT COUNT(*) FROM recovery_emails")
+    recovery_available = _count(gmail, "SELECT COUNT(*) FROM recovery_emails WHERE COALESCE(is_active, 1) = 1")
+
+    return DashboardStats(
+        total_users=total_users,
+        pending_submissions=pending_subs,
+        pending_normal=pending_normal,
+        pending_2fa=pending_2fa,
+        pending_withdrawals=pending_withdrawals,
+        recovery_total=recovery_total,
+        recovery_available=recovery_available,
+        pool_size=recovery_total,
+        pool_available=recovery_available,
+    )

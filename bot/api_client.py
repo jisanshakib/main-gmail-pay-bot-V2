@@ -1,0 +1,156 @@
+"""Async HTTP client for the FastAPI backend API."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Optional
+
+import aiohttp
+
+from bot.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+class APIError(Exception):
+    """Raised when the backend returns a non-2xx status."""
+
+    def __init__(self, status: int, detail: str = ""):
+        self.status = status
+        self.detail = detail
+        super().__init__(f"API {status}: {detail}")
+
+
+class APIClient:
+    """Thin async wrapper around the backend bot-facing endpoints."""
+
+    def __init__(self) -> None:
+        self._base = settings.API_BASE_URL.rstrip("/")
+        self._timeout = aiohttp.ClientTimeout(total=settings.API_TIMEOUT)
+        self._retries = settings.API_RETRIES
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    # -- lifecycle ------------------------------------------------------------
+
+    async def start(self) -> None:
+        self._session = aiohttp.ClientSession(timeout=self._timeout)
+
+    async def close(self) -> None:
+        if self._session:
+            await self._session.close()
+            self._session = None
+
+    # -- internal helpers -----------------------------------------------------
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: Any = None,
+    ) -> Any:
+        """Execute an HTTP request with automatic retry on transient errors."""
+        if not self._session:
+            await self.start()
+
+        url = f"{self._base}{path}"
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(1, self._retries + 2):  # +1 for the initial try
+            try:
+                async with self._session.request(  # type: ignore[union-attr]
+                    method, url, json=json, params=params
+                ) as resp:
+                    body = await resp.json() if resp.content_type == "application/json" else {}
+                    if resp.status >= 400:
+                        detail = body.get("detail", "") if isinstance(body, dict) else str(body)
+                        raise APIError(resp.status, detail)
+                    return body
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                if attempt <= self._retries:
+                    await asyncio.sleep(0.5 * attempt)
+                    logger.warning("Retry %d for %s %s: %s", attempt, method, path, exc)
+
+        raise last_exc  # type: ignore[misc]
+
+    # -- public API methods ---------------------------------------------------
+
+    async def register_user(self, telegram_id: int, username: str | None) -> dict:
+        """Register or update a user on /start."""
+        return await self._request(
+            "POST",
+            "/api/bot/register-user",
+            json={"telegram_id": telegram_id, "username": username or ""},
+        )
+
+    async def get_settings(self) -> dict:
+        """Fetch all bot_settings for the landing page and limits."""
+        return await self._request("GET", "/api/bot/settings")
+
+    async def get_user_info(self, telegram_id: int) -> dict:
+        """Get user profile + stats."""
+        return await self._request("GET", f"/api/bot/user-info/{telegram_id}")
+
+    async def get_balance(self, telegram_id: int) -> dict:
+        """Get user balances (main_balance, pending_balance)."""
+        return await self._request("GET", f"/api/bot/balance/{telegram_id}")
+
+    async def assign_task(self, telegram_id: int) -> dict:
+        """Assign a persistent recovery email + generated Gmail credentials to the user."""
+        return await self._request("GET", f"/api/bot/assign-task/{telegram_id}")
+
+    async def submit_account(
+        self,
+        telegram_id: int,
+        submission_type: str,
+        email: str,
+        password: str,
+        recovery_email: str | None = None,
+        secret_key_2fa: str | None = None,
+    ) -> dict:
+        """Submit a completed account (normal or 2fa)."""
+        payload: dict[str, Any] = {
+            "telegram_id": telegram_id,
+            "submission_type": submission_type,
+            "email": email,
+            "password": password,
+        }
+        if recovery_email:
+            payload["recovery_email"] = recovery_email
+        if secret_key_2fa:
+            payload["secret_key_2fa"] = secret_key_2fa
+        return await self._request("POST", "/api/bot/submit", json=payload)
+
+    async def request_withdrawal(
+        self,
+        telegram_id: int,
+        method: str,
+        wallet_or_number: str,
+        amount: float,
+    ) -> dict:
+        """Create a withdrawal request."""
+        return await self._request(
+            "POST",
+            "/api/bot/withdraw-request",
+            json={
+                "telegram_id": telegram_id,
+                "method": method,
+                "wallet_or_number": wallet_or_number,
+                "amount": amount,
+            },
+        )
+
+    async def check_ban(self, telegram_id: int) -> bool:
+        """Return True if the user is banned. Uses user-info endpoint."""
+        try:
+            info = await self.get_user_info(telegram_id)
+            return bool(info.get("is_banned", False))
+        except APIError:
+            return False
+
+
+# Module-level singleton
+api = APIClient()

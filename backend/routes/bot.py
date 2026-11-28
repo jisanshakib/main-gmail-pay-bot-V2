@@ -1,0 +1,340 @@
+"""
+Bot-facing API endpoints.
+Called by the Telegram bot to register users, assign persistent recovery-email tasks, submit work, etc.
+"""
+
+import random
+import secrets
+import string
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException
+
+from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
+from ..models import (
+    AssignTaskResponse,
+    BalanceResponse,
+    MessageResponse,
+    SubmissionCreate,
+    UserRegister,
+    UserResponse,
+    WithdrawalRequest,
+)
+
+router = APIRouter(prefix="/api/bot", tags=["bot"])
+
+_FIRST_NAMES = [
+    "alex", "emma", "liam", "olivia", "noah", "ava", "ethan", "sophia",
+    "lucas", "mia", "mason", "amelia", "logan", "harper", "james", "ella",
+    "daniel", "grace", "henry", "chloe", "owen", "lily", "caleb", "zoe",
+    "ryan", "nora", "nathan", "hannah", "dylan", "claire", "aiden", "ruby",
+]
+
+_LAST_NAMES = [
+    "carter", "miller", "wilson", "brooks", "parker", "hayes", "morgan", "reed",
+    "cooper", "foster", "turner", "bailey", "bennett", "sanders", "price", "ward",
+    "hughes", "collins", "stewart", "morris", "rogers", "cook", "bell", "murphy",
+    "rivera", "kelly", "howard", "cox", "richardson", "wood", "watson", "gray",
+]
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        if value is None or str(value).strip() == "":
+            return default
+        return float(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def _generate_password(length: int = 12) -> str:
+    """Generate a strong Gmail-compatible password."""
+    upper = string.ascii_uppercase
+    lower = string.ascii_lowercase
+    digits = string.digits
+    symbols = "@#$%&*!"
+    chars = [
+        secrets.choice(upper),
+        secrets.choice(upper),
+        secrets.choice(lower),
+        secrets.choice(lower),
+        secrets.choice(digits),
+        secrets.choice(digits),
+        secrets.choice(symbols),
+    ]
+    alphabet = upper + lower + digits
+    chars.extend(secrets.choice(alphabet) for _ in range(max(0, length - len(chars))))
+    random.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def _generate_gmail_credentials(gmail_db) -> tuple[str, str, str, str]:
+    """Generate a unique suggested (first_name, last_name, email, password) for a new Gmail account."""
+    for _ in range(20):
+        first = secrets.choice(_FIRST_NAMES)
+        last = secrets.choice(_LAST_NAMES)
+        num = secrets.randbelow(9000) + 1000
+        sep = secrets.choice([".", ""])
+        email = f"{first}{sep}{last}{num}@gmail.com"
+        exists = gmail_db.execute(
+            "SELECT 1 FROM submissions WHERE LOWER(email) = LOWER(?)",
+            [email],
+        ).fetchone()
+        if not exists:
+            return first.capitalize(), last.capitalize(), email, _generate_password()
+
+    # Fallback with random hex suffix
+    suffix = secrets.token_hex(4)
+    first = secrets.choice(_FIRST_NAMES)
+    last = secrets.choice(_LAST_NAMES)
+    return first.capitalize(), last.capitalize(), f"{first}.{last}.{suffix}@gmail.com", _generate_password()
+
+
+@router.post("/register-user", response_model=UserResponse)
+def register_user(user: UserRegister, db=Depends(get_core_db)):
+    """Register a new user or update username on /start."""
+    now = datetime.now(timezone.utc).isoformat()
+    db.execute(
+        """
+        INSERT INTO users (telegram_id, username, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(telegram_id) DO UPDATE SET username = excluded.username
+        """,
+        [user.telegram_id, user.username, now],
+    )
+    db.commit()
+    row = db.execute(
+        "SELECT telegram_id, username, main_balance, pending_balance, "
+        "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
+        "FROM users WHERE telegram_id = ?",
+        [user.telegram_id],
+    ).fetchone()
+    return UserResponse(
+        telegram_id=int(row[0]),
+        username=row[1],
+        main_balance=_safe_float(row[2]),
+        pending_balance=_safe_float(row[3]),
+        total_completed_gmails=int(row[4] or 0),
+        total_strikes=int(row[5] or 0),
+        is_banned=bool(row[6]),
+        block_until=row[7],
+        created_at=row[8],
+    )
+
+
+@router.get("/settings")
+def get_settings(db=Depends(get_core_db)):
+    """Fetch all bot_settings for the landing page and bot flows."""
+    rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
+    return {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+
+
+@router.get("/assign-task/{telegram_id}", response_model=AssignTaskResponse)
+def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_gmail_db)):
+    """Assign a persistent recovery Gmail + generated account credentials to a user for task creation."""
+    ensure_gmail_schema(gmail)
+
+    row = core.execute(
+        "SELECT is_banned, total_strikes, block_until FROM users WHERE telegram_id = ?",
+        [telegram_id],
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found. Please send /start first.")
+
+    is_banned, _total_strikes, block_until = row
+
+    if is_banned:
+        raise HTTPException(status_code=403, detail="Your account has been banned.")
+
+    # Check strike-block (24h block after every 3 strikes)
+    if block_until:
+        try:
+            block_dt = datetime.fromisoformat(str(block_until).replace("Z", "+00:00"))
+            if block_dt.tzinfo is None:
+                block_dt = block_dt.replace(tzinfo=timezone.utc)
+            now = datetime.now(timezone.utc)
+            if now < block_dt:
+                remaining = block_dt - now
+                hours = int(remaining.total_seconds() // 3600)
+                mins = int((remaining.total_seconds() % 3600) // 60)
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"You are temporarily blocked due to strikes. Unblocks in {hours}h {mins}m.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+        # Block expired or unparseable — clear it
+        core.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [telegram_id])
+        core.commit()
+
+    # Check no pending submission
+    pending = gmail.execute(
+        "SELECT id FROM submissions WHERE telegram_id = ? AND status = 'pending'",
+        [telegram_id],
+    ).fetchone()
+    if pending:
+        raise HTTPException(status_code=409, detail="You already have a pending submission. Wait for review.")
+
+    # Pick an active persistent recovery email (least-used first for even rotation).
+    # Recovery emails stay permanently active and reusable — they are NOT consumed on assignment.
+    rec_row = gmail.execute(
+        "SELECT id, email FROM recovery_emails "
+        "WHERE COALESCE(is_active, 1) = 1 "
+        "ORDER BY COALESCE(usage_count, 0) ASC, id ASC LIMIT 1"
+    ).fetchone()
+    if not rec_row:
+        raise HTTPException(
+            status_code=404,
+            detail="No active recovery emails are configured right now. Please try again later.",
+        )
+
+    rec_id, recovery_email = rec_row[0], str(rec_row[1]).strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    gmail.execute(
+        "UPDATE recovery_emails "
+        "SET usage_count = COALESCE(usage_count, 0) + 1, last_used_at = ? "
+        "WHERE id = ?",
+        [now_iso, rec_id],
+    )
+    gmail.commit()
+
+    first_name, last_name, email, password = _generate_gmail_credentials(gmail)
+
+    return AssignTaskResponse(
+        email=email,
+        password=password,
+        recovery_email=recovery_email,
+        first_name=first_name,
+        last_name=last_name,
+    )
+
+
+@router.post("/submit", response_model=MessageResponse)
+def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmail=Depends(get_gmail_db)):
+    """Submit a completed gmail account (normal or 2fa)."""
+    ensure_gmail_schema(gmail)
+    now = datetime.now(timezone.utc).isoformat()
+
+    sub_type = (submission.submission_type or "").strip().lower()
+    email = (submission.email or "").strip().lower()
+    password = (submission.password or "").strip()
+    recovery_email = (submission.recovery_email or "").strip() or None
+    secret_key_2fa = (submission.secret_key_2fa or "").strip() or None
+
+    if sub_type not in ("normal", "2fa"):
+        raise HTTPException(status_code=400, detail="submission_type must be 'normal' or '2fa'")
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="A valid email address is required")
+    if not password:
+        raise HTTPException(status_code=400, detail="Password is required")
+    if sub_type == "2fa" and not secret_key_2fa:
+        raise HTTPException(status_code=400, detail="secret_key_2fa is required for 2fa submissions")
+
+    # Check user exists
+    user = core.execute("SELECT telegram_id FROM users WHERE telegram_id = ?", [submission.telegram_id]).fetchone()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    # Insert submission — UNIQUE constraint on email prevents duplicates
+    try:
+        gmail.execute(
+            """
+            INSERT INTO submissions (
+                telegram_id, submission_type, email, password,
+                recovery_email, secret_key_2fa, status, exported, submitted_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?)
+            """,
+            [submission.telegram_id, sub_type, email, password, recovery_email, secret_key_2fa, now],
+        )
+        gmail.commit()
+    except Exception as e:
+        if "UNIQUE" in str(e).upper():
+            raise HTTPException(status_code=409, detail="This email has already been submitted")
+        raise
+
+    # Add rate to pending_balance
+    rate_key = "normal_rate" if sub_type == "normal" else "two_fa_rate"
+    rate_row = core.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [rate_key]).fetchone()
+    rate = _safe_float(rate_row[0] if rate_row else None, 0.0)
+    core.execute(
+        "UPDATE users SET pending_balance = COALESCE(pending_balance, 0) + ? WHERE telegram_id = ?",
+        [rate, submission.telegram_id],
+    )
+    core.commit()
+
+    return MessageResponse(message="Submission received successfully")
+
+
+@router.post("/withdraw-request", response_model=MessageResponse)
+def withdraw_request(req: WithdrawalRequest, db=Depends(get_core_db)):
+    """Create a withdrawal request enforcing the configurable min_withdrawal setting."""
+    now = datetime.now(timezone.utc).isoformat()
+
+    row = db.execute("SELECT main_balance FROM users WHERE telegram_id = ?", [req.telegram_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    main_balance = _safe_float(row[0], 0.0)
+    if req.amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be positive")
+
+    # Check min withdrawal
+    min_row = db.execute("SELECT key_value FROM bot_settings WHERE key_name = 'min_withdrawal'").fetchone()
+    min_wd = _safe_float(min_row[0] if min_row else None, 0.0)
+    if req.amount < min_wd:
+        raise HTTPException(status_code=400, detail=f"Minimum withdrawal is ${min_wd:.2f}")
+
+    if req.amount > main_balance:
+        raise HTTPException(status_code=400, detail=f"Insufficient balance. Available: ${main_balance:.2f}")
+
+    # Deduct and create request
+    db.execute(
+        "UPDATE users SET main_balance = COALESCE(main_balance, 0) - ? WHERE telegram_id = ?",
+        [req.amount, req.telegram_id],
+    )
+    db.execute(
+        "INSERT INTO withdrawals (telegram_id, method, wallet_or_number, amount, status, requested_at) "
+        "VALUES (?, ?, ?, ?, 'pending', ?)",
+        [req.telegram_id, req.method, req.wallet_or_number, req.amount, now],
+    )
+    db.commit()
+    return MessageResponse(message="Withdrawal request submitted successfully")
+
+
+@router.get("/balance/{telegram_id}", response_model=BalanceResponse)
+def get_balance(telegram_id: int, db=Depends(get_core_db)):
+    """Get user balances."""
+    row = db.execute("SELECT main_balance, pending_balance FROM users WHERE telegram_id = ?", [telegram_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    return BalanceResponse(
+        main_balance=_safe_float(row[0], 0.0),
+        pending_balance=_safe_float(row[1], 0.0),
+    )
+
+
+@router.get("/user-info/{telegram_id}", response_model=UserResponse)
+def get_user_info(telegram_id: int, db=Depends(get_core_db)):
+    """Get full user profile + stats."""
+    row = db.execute(
+        "SELECT telegram_id, username, main_balance, pending_balance, "
+        "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
+        "FROM users WHERE telegram_id = ?",
+        [telegram_id],
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    return UserResponse(
+        telegram_id=int(row[0]),
+        username=row[1],
+        main_balance=_safe_float(row[2], 0.0),
+        pending_balance=_safe_float(row[3], 0.0),
+        total_completed_gmails=int(row[4] or 0),
+        total_strikes=int(row[5] or 0),
+        is_banned=bool(row[6]),
+        block_until=row[7],
+        created_at=row[8],
+    )
