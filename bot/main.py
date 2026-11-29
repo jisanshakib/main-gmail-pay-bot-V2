@@ -18,7 +18,12 @@ from aiohttp import web
 from bot.api_client import api
 from bot.config import settings
 from bot.handlers import start, tasks, balance, withdrawals
-from bot.middleware import BanCheckMiddleware, RateLimitMiddleware, AutoRegisterMiddleware
+from bot.middleware import (
+    BotMaintenanceMiddleware,
+    BanCheckMiddleware,
+    RateLimitMiddleware,
+    AutoRegisterMiddleware,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -30,6 +35,11 @@ logger = logging.getLogger(__name__)
 
 def _build_dispatcher() -> Dispatcher:
     dp = Dispatcher()
+
+    # Register outer maintenance gate first so ANY message/command/button/callback is
+    # immediately intercepted when the admin has stopped the bot.
+    dp.message.outer_middleware(BotMaintenanceMiddleware())
+    dp.callback_query.outer_middleware(BotMaintenanceMiddleware())
 
     # Register middleware (outer → inner execution order)
     dp.message.middleware(RateLimitMiddleware())

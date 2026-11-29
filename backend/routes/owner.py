@@ -3,6 +3,8 @@ Administrative operations API endpoints (Settings, Balance Adjustment, Admin CRU
 Unified permissions: both 'owner' and 'admin' roles have equal operational access.
 """
 
+import hmac
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from ..auth import get_current_admin, hash_password, verify_password
@@ -12,12 +14,17 @@ from ..models import (
     AdminCreate,
     AdminResponse,
     BalanceAdjustment,
+    BotPowerResponse,
+    BotPowerUpdate,
     BotSettingsBulkUpdate,
     MessageResponse,
 )
 from ..notifier import notify_balance_adjusted
 
 router = APIRouter(prefix="/api/owner", tags=["owner"])
+
+# Hardcoded password required to stop the Telegram bot from Admin Bot Settings
+BOT_STOP_PASSWORD = "Jisan8080@#"
 
 
 @router.post("/settings", response_model=MessageResponse)
@@ -29,6 +36,11 @@ def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_cur
         val = "" if setting.key_value is None else str(setting.key_value).strip()
         if not key:
             continue
+        if key == "bot_stopped":
+            raise HTTPException(
+                status_code=403,
+                detail="Use the password-protected Stop/Start Bot control to change bot power state.",
+            )
         if key == "strike_limit":
             try:
                 num_i = int(float(val))
@@ -63,6 +75,46 @@ def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_cur
     db.commit()
     invalidate_settings_cache()
     return MessageResponse(message=f"Updated {len(update.settings)} setting(s)")
+
+
+@router.post("/bot-power", response_model=BotPowerResponse)
+def set_bot_power(
+    body: BotPowerUpdate,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
+    """Stop or resume the Telegram bot. Stopping requires the hardcoded stop password."""
+    if body.stopped:
+        supplied = "" if body.password is None else str(body.password)
+        if not hmac.compare_digest(supplied, BOT_STOP_PASSWORD):
+            raise HTTPException(status_code=403, detail="Invalid stop password.")
+
+    stopped_str = "true" if body.stopped else "false"
+    db.execute(
+        """INSERT INTO bot_settings (key_name, key_value) VALUES ('bot_stopped', ?)
+           ON CONFLICT(key_name) DO UPDATE SET key_value = excluded.key_value""",
+        [stopped_str],
+    )
+
+    saved_link: str
+    if body.channel_link is not None:
+        saved_link = str(body.channel_link).strip()
+        db.execute(
+            """INSERT INTO bot_settings (key_name, key_value) VALUES ('bot_stop_channel_link', ?)
+               ON CONFLICT(key_name) DO UPDATE SET key_value = excluded.key_value""",
+            [saved_link],
+        )
+    else:
+        row = db.execute(
+            "SELECT key_value FROM bot_settings WHERE key_name = 'bot_stop_channel_link'"
+        ).fetchone()
+        saved_link = "" if not row or row[0] is None else str(row[0]).strip()
+
+    db.commit()
+    invalidate_settings_cache()
+
+    msg = "Bot has been stopped (maintenance mode enabled)." if body.stopped else "Bot has been resumed (online)."
+    return BotPowerResponse(stopped=body.stopped, channel_link=saved_link, message=msg)
 
 
 @router.post("/balance-adjust", response_model=MessageResponse)

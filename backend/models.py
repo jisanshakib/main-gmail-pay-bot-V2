@@ -66,6 +66,18 @@ class BotSettingsBulkUpdate(BaseModel):
     settings: List[BotSettingUpdate]
 
 
+class BotPowerUpdate(BaseModel):
+    stopped: bool
+    password: Optional[str] = None
+    channel_link: Optional[str] = None
+
+
+class BotPowerResponse(BaseModel):
+    stopped: bool
+    channel_link: str = ""
+    message: str
+
+
 # ── Withdrawals ──────────────────────────────────────────────────
 
 class WithdrawalRequest(BaseModel):

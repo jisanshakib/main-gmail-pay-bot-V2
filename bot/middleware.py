@@ -1,7 +1,8 @@
-"""Aiogram middleware: ban-check, rate-limit, auto-register."""
+"""Aiogram middleware: maintenance/stop gate, ban-check, rate-limit, auto-register."""
 
 from __future__ import annotations
 
+import html
 import logging
 import time
 from typing import Any, Awaitable, Callable, Dict
@@ -11,8 +12,88 @@ from aiogram.types import Message, CallbackQuery, TelegramObject, Update
 
 from bot.api_client import api, APIError
 from bot.config import settings
+from bot.i18n import get_user_lang
 
 logger = logging.getLogger(__name__)
+
+
+def is_bot_stopped_value(raw: Any) -> bool:
+    """Return True if the persisted bot_stopped setting indicates maintenance/off state."""
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def format_bot_stopped_message(lang: str, channel_link: str) -> str:
+    """Build localized offline/maintenance message with the admin-configured update channel link."""
+    link = (channel_link or "").strip()
+    safe_link = html.escape(link)
+    if lang == "bn":
+        if safe_link:
+            return (
+                "⛔ বট এই মুহূর্তে অফ আছে।\n"
+                "সকল ধরনের আপডেট জানার জন্য এই চ্যানেলে জয়েন করুন:\n"
+                f"{safe_link}"
+            )
+        return (
+            "⛔ বট এই মুহূর্তে অফ আছে।\n"
+            "অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।"
+        )
+    if safe_link:
+        return (
+            "⛔ The bot is currently off.\n"
+            "Join this channel for all updates:\n"
+            f"{safe_link}"
+        )
+    return (
+        "⛔ The bot is currently off.\n"
+        "Please check back later."
+    )
+
+
+class BotMaintenanceMiddleware(BaseMiddleware):
+    """Outer middleware that intercepts ALL user interactions when the admin has stopped the bot."""
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        try:
+            cfg = await api.get_settings(max_age=5.0)
+        except Exception as exc:
+            logger.debug("Maintenance check skipped (settings fetch failed): %s", exc)
+            return await handler(event, data)
+
+        if not is_bot_stopped_value(cfg.get("bot_stopped")):
+            return await handler(event, data)
+
+        tg_id = _get_tg_id(event)
+        lang = "en"
+        if tg_id is not None:
+            try:
+                lang = await get_user_lang(tg_id)
+            except Exception:
+                lang = "en"
+
+        channel_link = (
+            str(cfg.get("bot_stop_channel_link") or "").strip()
+            or str(cfg.get("news_channel") or "").strip()
+        )
+        msg_text = format_bot_stopped_message(lang, channel_link)
+
+        if isinstance(event, Message):
+            await event.answer(msg_text, parse_mode="HTML")
+            return
+        if isinstance(event, CallbackQuery):
+            alert = "⛔ বট এই মুহূর্তে অফ আছে।" if lang == "bn" else "⛔ The bot is currently off."
+            try:
+                await event.answer(alert, show_alert=True)
+            except Exception:
+                pass
+            if event.message is not None:
+                await event.message.answer(msg_text, parse_mode="HTML")
+            return
+        return
 
 # ── Ban-check cache (telegram_id → (is_banned, expires_at)) ─────────────────
 

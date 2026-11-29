@@ -432,6 +432,8 @@ DEFAULT_SETTINGS = {
     "usd_to_bdt_rate": "125.00",
     "strike_limit": "5",
     "submission_rate_limit_minutes": "7",
+    "bot_stopped": "false",
+    "bot_stop_channel_link": "",
 }
 
 

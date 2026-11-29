@@ -284,6 +284,8 @@ def get_settings(db=Depends(get_core_db)):
         return cached
     rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
     result = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+    result.setdefault("bot_stopped", "false")
+    result.setdefault("bot_stop_channel_link", "")
     set_cached_settings(result)
     return result
 

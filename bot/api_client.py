@@ -32,8 +32,9 @@ class APIClient:
         self._timeout = aiohttp.ClientTimeout(total=settings.API_TIMEOUT)
         self._retries = settings.API_RETRIES
         self._session: Optional[aiohttp.ClientSession] = None
-        # Short-TTL cache for slow-changing bot_settings (rates, strike_limit, channel/help, min_withdrawal)
-        self._settings_cache: Optional[tuple[dict, float]] = None
+        # Short-TTL cache for slow-changing bot_settings (rates, strike_limit, channel/help, min_withdrawal, bot_stopped)
+        # Tuple: (settings_dict, fetched_at_monotonic, expires_at_monotonic)
+        self._settings_cache: Optional[tuple[dict, float, float]] = None
         self._settings_lock: Optional[asyncio.Lock] = None
 
     def invalidate_settings_cache(self) -> None:
@@ -105,13 +106,17 @@ class APIClient:
             json={"telegram_id": telegram_id, "username": username or ""},
         )
 
-    async def get_settings(self, force_refresh: bool = False) -> dict:
+    async def get_settings(self, force_refresh: bool = False, max_age: Optional[float] = None) -> dict:
         """Fetch bot_settings with short-TTL caching (default 45s) & lock deduplication.
-        Never caches live balances, live strikes, or recent submissions."""
+        Never caches live balances, live strikes, or recent submissions.
+        Optional *max_age* (seconds) enforces a tighter staleness bound (e.g. for bot_stopped checks)."""
         now = time.monotonic()
         cached = self._settings_cache
-        if not force_refresh and cached is not None and now < cached[1]:
-            return dict(cached[0])
+        if not force_refresh and cached is not None:
+            data_c, fetched_at, expires_at = cached
+            age_ok = True if max_age is None else (now - fetched_at) < max_age
+            if now < expires_at and age_ok:
+                return dict(data_c)
 
         if self._settings_lock is None:
             self._settings_lock = asyncio.Lock()
@@ -119,13 +124,17 @@ class APIClient:
         async with self._settings_lock:
             now = time.monotonic()
             cached = self._settings_cache
-            if not force_refresh and cached is not None and now < cached[1]:
-                return dict(cached[0])
+            if not force_refresh and cached is not None:
+                data_c, fetched_at, expires_at = cached
+                age_ok = True if max_age is None else (now - fetched_at) < max_age
+                if now < expires_at and age_ok:
+                    return dict(data_c)
 
             data = await self._request("GET", "/api/bot/settings")
             if isinstance(data, dict):
                 ttl = max(1, int(getattr(settings, "SETTINGS_CACHE_TTL", 45)))
-                self._settings_cache = (dict(data), time.monotonic() + ttl)
+                done_at = time.monotonic()
+                self._settings_cache = (dict(data), done_at, done_at + ttl)
                 return dict(data)
             return {}
 
