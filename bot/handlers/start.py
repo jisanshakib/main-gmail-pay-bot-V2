@@ -24,6 +24,7 @@ from bot.i18n import (
     cache_user_lang,
     format_rate,
     format_usd_bdt,
+    get_known_user_lang,
     get_user_lang,
     normalize_lang,
     parse_bdt_rate,
@@ -36,83 +37,116 @@ from bot.keyboards import (
     language_reply_keyboard,
     main_menu_keyboard,
 )
+from bot.middleware import (
+    is_user_registered,
+    mark_user_registered,
+    needs_profile_sync,
+)
+from bot.welcome_cache import welcome_cache
 
 logger = logging.getLogger(__name__)
 router = Router(name="start")
 
+# Keep strong references to fire-and-forget profile sync tasks so Python GC never drops them
+_bg_tasks: set[asyncio.Task] = set()
+
+_BILINGUAL_LANG_PROMPT = (
+    "🌐 <b>আপনি কোন ভাষা ব্যবহার করতে যাচ্ছেন?</b>\n"
+    "<b>Which language do you want to use?</b>\n\n"
+    "দয়া করে নিচের মেনু থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
+    "Please select your preferred language from the bottom menu:"
+)
+
+
+async def _sync_user_profile_bg(tg_id: int, username: str, full_name: str) -> None:
+    """Non-blocking background sync of Telegram username/full_name for already-registered /start users."""
+    try:
+        user_data = await api.register_user(tg_id, username, full_name=full_name)
+        mark_user_registered(tg_id, username, full_name=full_name)
+        if isinstance(user_data, dict) and user_data.get("language"):
+            cache_user_lang(tg_id, user_data.get("language"))
+    except Exception as exc:
+        logger.debug("Background profile sync failed for %s: %s", tg_id, exc)
+
 
 async def _send_landing(message: Message, lang: str) -> None:
-    """Build and send the localized dynamic landing page with the standard bottom main menu."""
-    try:
-        s = await api.get_settings()
-    except Exception:
-        s = {}
+    """Serve the localized `/start` welcome message immediately from the persistent in-memory cache."""
+    payload = await welcome_cache.get_or_load(lang, fetcher=api.get_welcome_message)
+    markup = main_menu_keyboard(payload.lang)
 
-    bot_name = s.get("bot_name", "Gmail Bot")
-    description = s.get("bot_description") or tr(
-        lang,
-        "Welcome! Complete Gmail tasks and earn rewards. 💰",
-        "স্বাগতম! জিমেইল কাজ সম্পন্ন করুন এবং আয় করুন। 💰",
-    )
-    channel_link = s.get("news_channel") or s.get("channel_link", "")
-    support_user = s.get("support_username", "")
-    banner_url = s.get("banner_image_url", "")
-    news = s.get("news", "")
+    if payload.banner_url:
+        if payload.banner_file_id:
+            try:
+                await message.answer_photo(
+                    payload.banner_file_id,
+                    caption=payload.text,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                )
+                return
+            except Exception:
+                welcome_cache.clear_banner_file_id(payload.banner_url, payload.version)
 
-    lines = [
-        tr(lang, f"<b>👋 Welcome to {bot_name}!</b>\n", f"<b>👋 {bot_name}-এ স্বাগতম!</b>\n")
-    ]
-    if description:
-        lines.append(f"{description}\n")
-    if news:
-        lines.append(
-            tr(lang, f"📰 <b>Latest News:</b> {news}\n", f"📰 <b>সর্বশেষ খবর:</b> {news}\n")
-        )
-    if channel_link:
-        lines.append(
-            tr(
-                lang,
-                f"📢 <b>Join our channel:</b> <a href=\"{channel_link}\">Click Here</a>\n",
-                f"📢 <b>আমাদের চ্যানেলে যোগ দিন:</b> <a href=\"{channel_link}\">এখানে ক্লিক করুন</a>\n",
-            )
-        )
-    if support_user:
-        handle = support_user if support_user.startswith("@") else f"@{support_user}"
-        lines.append(
-            tr(lang, f"🛟 <b>Support:</b> {handle}\n", f"🛟 <b>সাপোর্ট:</b> {handle}\n")
-        )
-    lines.append(
-        tr(lang, "Use the menu below to get started. ⬇️", "শুরু করতে নিচের মেনু ব্যবহার করুন। ⬇️")
-    )
-
-    text = "\n".join(lines)
-
-    if banner_url:
         try:
-            await message.answer_photo(
-                URLInputFile(banner_url),
-                caption=text,
+            sent = await message.answer_photo(
+                URLInputFile(payload.banner_url),
+                caption=payload.text,
                 parse_mode="HTML",
-                reply_markup=main_menu_keyboard(lang),
+                reply_markup=markup,
             )
+            if getattr(sent, "photo", None):
+                welcome_cache.set_banner_file_id(
+                    payload.banner_url,
+                    payload.version,
+                    sent.photo[-1].file_id,
+                )
             return
         except Exception:
             pass
 
-    await message.answer(text, parse_mode="HTML", reply_markup=main_menu_keyboard(lang))
+    await message.answer(payload.text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.message(StateFilter("*"), CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
+async def cmd_start(
+    message: Message,
+    state: FSMContext,
+    registered_user: dict | None = None,
+) -> None:
     await state.clear()
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    username = message.from_user.username  # type: ignore[union-attr]
+    username = message.from_user.username or ""  # type: ignore[union-attr]
     full_name = getattr(message.from_user, "full_name", "") or ""  # type: ignore[union-attr]
 
-    # Register / update user and check if they already chose a language
+    # Fast path 1: AutoRegisterMiddleware just registered this user on this exact update
+    if isinstance(registered_user, dict):
+        user_lang = normalize_lang(registered_user.get("language"))
+        if not user_lang:
+            await message.answer(
+                _BILINGUAL_LANG_PROMPT,
+                parse_mode="HTML",
+                reply_markup=language_reply_keyboard(show_back=False),
+            )
+            return
+        cache_user_lang(tg_id, user_lang)
+        await _send_landing(message, user_lang)
+        return
+
+    # Fast path 2: Returning user with remembered language — serve /start INSTANTLY from memory
+    known_lang = get_known_user_lang(tg_id)
+    if known_lang and is_user_registered(tg_id):
+        await _send_landing(message, known_lang)
+        if needs_profile_sync(tg_id, username, full_name):
+            task = asyncio.create_task(_sync_user_profile_bg(tg_id, username, full_name))
+            _bg_tasks.add(task)
+            task.add_done_callback(_bg_tasks.discard)
+        return
+
+    # Cold path (first /start before language chosen, or after bot restart without middleware hit)
     user_lang = None
     try:
-        user_data = await api.register_user(tg_id, username or "", full_name=full_name)
+        user_data = await api.register_user(tg_id, username, full_name=full_name)
+        mark_user_registered(tg_id, username, full_name=full_name)
         user_lang = normalize_lang(user_data.get("language") if isinstance(user_data, dict) else None)
     except APIError as exc:
         logger.error("register_user failed: %s", exc)
@@ -120,15 +154,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         logger.error("register_user unexpected error: %s", exc)
 
     if not user_lang:
-        # Brand-new user — prompt in BOTH Bangla and English using bottom Reply Keyboard
-        prompt = (
-            "🌐 <b>আপনি কোন ভাষা ব্যবহার করতে যাচ্ছেন?</b>\n"
-            "<b>Which language do you want to use?</b>\n\n"
-            "দয়া করে নিচের মেনু থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
-            "Please select your preferred language from the bottom menu:"
-        )
         await message.answer(
-            prompt,
+            _BILINGUAL_LANG_PROMPT,
             parse_mode="HTML",
             reply_markup=language_reply_keyboard(show_back=False),
         )

@@ -24,6 +24,7 @@ from bot.middleware import (
     RateLimitMiddleware,
     AutoRegisterMiddleware,
 )
+from bot.welcome_cache import welcome_cache
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,6 +61,9 @@ def _build_dispatcher() -> Dispatcher:
 async def _on_startup(bot: Bot) -> None:
     logger.info("Bot starting up...")
     await api.start()
+    # Pre-warm persistent zero-expiry /start welcome cache on standalone bot startup
+    if await welcome_cache.preload(api.get_welcome_message):
+        logger.info("Pre-warmed persistent /start welcome cache (version=%s).", welcome_cache.version)
     if settings.use_webhook:
         await bot.set_webhook(
             settings.WEBHOOK_URL,
@@ -123,10 +127,21 @@ async def run_webhook() -> None:
         await dp.feed_update(bot=bot, update=update)
         return web.Response(text="ok")
 
+    async def invalidate_welcome_handler(request: web.Request) -> web.Response:
+        if settings.WEBHOOK_SECRET:
+            if request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != settings.WEBHOOK_SECRET:
+                return web.Response(status=403, text="forbidden")
+
+        api.invalidate_settings_cache()
+        welcome_cache.invalidate()
+        await welcome_cache.preload(api.get_welcome_message)
+        return web.json_response({"status": "refreshed", "version": welcome_cache.version})
+
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
     app.router.add_get("/ping", health)
     app.router.add_post("/webhook", webhook_handler)
+    app.router.add_post("/internal/invalidate-welcome-cache", invalidate_welcome_handler)
 
     async def on_startup_app(_app: web.Application) -> None:
         await _on_startup(bot)

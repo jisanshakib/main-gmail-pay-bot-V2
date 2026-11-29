@@ -12,7 +12,7 @@ from aiogram.types import Message, CallbackQuery, TelegramObject, Update
 
 from bot.api_client import api, APIError
 from bot.config import settings
-from bot.i18n import get_user_lang
+from bot.i18n import cache_user_lang, get_user_lang
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +188,27 @@ class RateLimitMiddleware(BaseMiddleware):
 # ── Auto-register middleware ─────────────────────────────────────────────────
 
 _registered: set[int] = set()
+_registered_profiles: Dict[int, tuple[str, str]] = {}
+
+
+def is_user_registered(telegram_id: int) -> bool:
+    """Return True if *telegram_id* has already been registered during this bot session."""
+    return int(telegram_id) in _registered
+
+
+def mark_user_registered(telegram_id: int, username: str = "", full_name: str = "") -> None:
+    """Record that *telegram_id* is registered along with their last synced profile fields."""
+    tid = int(telegram_id)
+    _registered.add(tid)
+    _registered_profiles[tid] = (username or "", (full_name or "").strip())
+
+
+def needs_profile_sync(telegram_id: int, username: str = "", full_name: str = "") -> bool:
+    """Return True if user's username or full_name changed since last registration sync."""
+    tid = int(telegram_id)
+    if tid not in _registered:
+        return True
+    return _registered_profiles.get(tid) != (username or "", (full_name or "").strip())
 
 
 class AutoRegisterMiddleware(BaseMiddleware):
@@ -207,8 +228,12 @@ class AutoRegisterMiddleware(BaseMiddleware):
                 username = event.from_user.username
                 full_name = getattr(event.from_user, "full_name", "") or ""
             try:
-                await api.register_user(tg_id, username or "", full_name=full_name)
-                _registered.add(tg_id)
+                user_data = await api.register_user(tg_id, username or "", full_name=full_name)
+                mark_user_registered(tg_id, username or "", full_name=full_name)
+                if isinstance(user_data, dict):
+                    data["registered_user"] = user_data
+                    if user_data.get("language"):
+                        cache_user_lang(tg_id, user_data.get("language"))
             except Exception as exc:
                 logger.warning("Auto-register failed for %s: %s", tg_id, exc)
 

@@ -8,7 +8,12 @@ import hmac
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from ..auth import get_current_admin, hash_password, verify_password
-from ..cache import invalidate_settings_cache, invalidate_user_cache
+from ..cache import (
+    invalidate_settings_cache,
+    invalidate_user_cache,
+    notify_external_bot_welcome_invalidation,
+    refresh_settings_and_welcome_cache,
+)
 from ..database import get_core_db
 from ..models import (
     AdminCreate,
@@ -28,7 +33,12 @@ BOT_STOP_PASSWORD = "Jisan8080@#"
 
 
 @router.post("/settings", response_model=MessageResponse)
-def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
+def update_settings(
+    update: BotSettingsBulkUpdate,
+    background_tasks: BackgroundTasks,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_core_db),
+):
     """Update bot_settings key-value pairs (accessible to all admins and owners)."""
     numeric_non_negative = {"min_withdrawal", "normal_rate", "two_fa_rate", "ref_bonus", "usd_to_bdt_rate"}
     for setting in update.settings:
@@ -73,7 +83,10 @@ def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_cur
             [key, val],
         )
     db.commit()
-    invalidate_settings_cache()
+    rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
+    fresh_settings = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+    new_version = refresh_settings_and_welcome_cache(fresh_settings)
+    background_tasks.add_task(notify_external_bot_welcome_invalidation, new_version)
     return MessageResponse(message=f"Updated {len(update.settings)} setting(s)")
 
 
@@ -111,7 +124,7 @@ def set_bot_power(
         saved_link = "" if not row or row[0] is None else str(row[0]).strip()
 
     db.commit()
-    invalidate_settings_cache()
+    invalidate_settings_cache(invalidate_welcome=False)
 
     msg = "Bot has been stopped (maintenance mode enabled)." if body.stopped else "Bot has been resumed (online)."
     return BotPowerResponse(stopped=body.stopped, channel_link=saved_link, message=msg)

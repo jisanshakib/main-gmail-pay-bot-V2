@@ -16,6 +16,8 @@ from ..cache import (
     get_cached_settings,
     invalidate_settings_cache,
     invalidate_user_cache,
+    notify_external_bot_welcome_invalidation,
+    refresh_settings_and_welcome_cache,
     set_cached_settings,
 )
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
@@ -691,6 +693,7 @@ def get_admin_settings(admin: dict = Depends(get_current_admin), db=Depends(get_
 @router.post("/settings", response_model=MessageResponse)
 def update_admin_settings(
     update: BotSettingsBulkUpdate,
+    background_tasks: BackgroundTasks,
     admin: dict = Depends(get_current_admin),
     db=Depends(get_core_db),
 ):
@@ -738,7 +741,10 @@ def update_admin_settings(
             [key, val],
         )
     db.commit()
-    invalidate_settings_cache()
+    rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
+    fresh_settings = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+    new_version = refresh_settings_and_welcome_cache(fresh_settings)
+    background_tasks.add_task(notify_external_bot_welcome_invalidation, new_version)
     return MessageResponse(message=f"Updated {len(update.settings)} setting(s)")
 
 

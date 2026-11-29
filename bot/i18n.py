@@ -16,6 +16,8 @@ DEFAULT_USD_TO_BDT_RATE = 125.0
 
 # Strictly per-user short-TTL in-memory cache: telegram_id -> ("en" | "bn", expires_at)
 _user_lang_cache: Dict[int, tuple[str, float]] = {}
+# Persistent remembered language for returning `/start` users (updated immediately on set_user_lang / invalidate)
+_known_user_lang: Dict[int, str] = {}
 
 
 def _lang_ttl() -> float:
@@ -32,13 +34,22 @@ def normalize_lang(lang: Optional[str]) -> Optional[str]:
 def cache_user_lang(telegram_id: int, lang: Optional[str]) -> Optional[str]:
     norm = normalize_lang(lang)
     if norm:
-        _user_lang_cache[telegram_id] = (norm, time.monotonic() + _lang_ttl())
+        tid = int(telegram_id)
+        _user_lang_cache[tid] = (norm, time.monotonic() + _lang_ttl())
+        _known_user_lang[tid] = norm
     return norm
 
 
 def invalidate_user_lang(telegram_id: int) -> None:
     """Immediately drop cached language preference for *telegram_id*."""
-    _user_lang_cache.pop(int(telegram_id), None)
+    tid = int(telegram_id)
+    _user_lang_cache.pop(tid, None)
+    _known_user_lang.pop(tid, None)
+
+
+def get_known_user_lang(telegram_id: int) -> Optional[str]:
+    """Return remembered language ('en' or 'bn') for instant returning-user `/start`, or None."""
+    return _known_user_lang.get(int(telegram_id))
 
 
 def get_cached_lang(telegram_id: int) -> Optional[str]:

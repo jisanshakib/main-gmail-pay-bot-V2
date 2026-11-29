@@ -10,20 +10,23 @@ import secrets
 import string
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from ..cache import (
     _MISSING,
+    compute_welcome_version,
     get_cached_settings,
     get_cached_user_lang,
     get_cached_user_profile,
     get_cached_user_submissions,
+    get_persistent_welcome_payload,
     invalidate_user_cache,
     invalidate_user_lang_cache,
     set_cached_settings,
     set_cached_user_lang,
     set_cached_user_profile,
     set_cached_user_submissions,
+    set_persistent_welcome_payload,
 )
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
 from ..models import (
@@ -281,17 +284,52 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
 
 
 @router.get("/settings")
-def get_settings(db=Depends(get_core_db)):
+def get_settings(response: Response, db=Depends(get_core_db)):
     """Fetch all bot_settings with short-TTL caching (invalidated immediately on admin settings update)."""
     cached = get_cached_settings()
     if cached is not None:
+        welcome_payload = get_persistent_welcome_payload()
+        ver = welcome_payload["version"] if welcome_payload is not None else compute_welcome_version(cached)
+        response.headers["X-Welcome-Version"] = ver
         return cached
     rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
     result = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
     result.setdefault("bot_stopped", "false")
     result.setdefault("bot_stop_channel_link", "")
     set_cached_settings(result)
+    welcome_payload = set_persistent_welcome_payload(result)
+    response.headers["X-Welcome-Version"] = welcome_payload["version"]
     return result
+
+
+@router.get("/welcome-message")
+def get_welcome_message(request: Request, response: Response, db=Depends(get_core_db)):
+    """
+    Serve `/start` welcome message settings + version/ETag from the persistent zero-expiry
+    in-memory cache. Only hits the database on cold start or after an admin settings update.
+    Supports `If-None-Match` for zero-payload version checks by standalone bots.
+    """
+    payload = get_persistent_welcome_payload()
+    if payload is None:
+        rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
+        result = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+        result.setdefault("bot_stopped", "false")
+        result.setdefault("bot_stop_channel_link", "")
+        set_cached_settings(result)
+        payload = set_persistent_welcome_payload(result)
+
+    version = payload["version"]
+    etag = f'"{version}"'
+    if_none_match = (request.headers.get("if-none-match") or "").strip()
+    if if_none_match in (etag, version):
+        return Response(
+            status_code=304,
+            headers={"ETag": etag, "X-Welcome-Version": version},
+        )
+
+    response.headers["ETag"] = etag
+    response.headers["X-Welcome-Version"] = version
+    return payload
 
 
 @router.get("/assign-task/{telegram_id}", response_model=AssignTaskResponse)

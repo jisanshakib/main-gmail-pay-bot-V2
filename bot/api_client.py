@@ -63,6 +63,7 @@ class APIClient:
         *,
         json: Any = None,
         params: Any = None,
+        return_headers: bool = False,
     ) -> Any:
         """Execute an HTTP request with automatic retry on transient errors."""
         if not self._session:
@@ -87,6 +88,8 @@ class APIClient:
                             msg = str(raw_detail.get("message") or raw_detail.get("detail") or "")
                             raise APIError(resp.status, msg, data=raw_detail)
                         raise APIError(resp.status, str(raw_detail))
+                    if return_headers:
+                        return body, dict(resp.headers)
                     return body
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_exc = exc
@@ -136,13 +139,29 @@ class APIClient:
                 if now < expires_at and age_ok:
                     return dict(data_c)
 
-            data = await self._request("GET", "/api/bot/settings")
+            data, headers = await self._request("GET", "/api/bot/settings", return_headers=True)
             if isinstance(data, dict):
                 ttl = max(1, int(getattr(settings, "SETTINGS_CACHE_TTL", 45)))
                 done_at = time.monotonic()
                 self._settings_cache = (dict(data), done_at, done_at + ttl)
+                # Keep the persistent /start welcome cache automatically in sync with version changes
+                try:
+                    from bot.welcome_cache import welcome_cache
+                    header_ver = (
+                        headers.get("X-Welcome-Version")
+                        or headers.get("x-welcome-version")
+                        or None
+                    )
+                    welcome_cache.sync_from_settings(data, version=header_ver)
+                except Exception:
+                    pass
                 return dict(data)
             return {}
+
+    async def get_welcome_message(self) -> dict:
+        """Fetch persistent `/start` welcome settings + version/ETag from the backend."""
+        res = await self._request("GET", "/api/bot/welcome-message")
+        return res if isinstance(res, dict) else {}
 
     async def get_user_info(self, telegram_id: int) -> dict:
         """Get user profile + stats."""

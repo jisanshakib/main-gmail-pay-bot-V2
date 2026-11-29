@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 
 load_dotenv()
 
+from .cache import refresh_settings_and_welcome_cache
 from .database import _get_core_db, close_pool, init_databases
 from .routes import admin, bot as bot_routes, owner
 
@@ -67,6 +68,19 @@ async def _start_embedded_bot() -> None:
     api_base = os.getenv("API_BASE_URL", "").strip() or f"http://127.0.0.1:{port}"
     bot_api._base = api_base.rstrip("/")
     await bot_api.start()
+
+    # Pre-warm persistent zero-expiry /start welcome cache from DB so the very first /start is instant
+    try:
+        db = _get_core_db()
+        try:
+            rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
+            initial_settings = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+            ver = refresh_settings_and_welcome_cache(initial_settings)
+            logger.info("[BOT] Pre-warmed persistent /start welcome cache (version=%s).", ver)
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("[BOT] Welcome cache startup pre-warm skipped: %s", exc)
 
     _tg_bot = Bot(
         token=token,
