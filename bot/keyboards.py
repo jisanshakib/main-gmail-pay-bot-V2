@@ -77,7 +77,7 @@ def profile_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
 
 
 def help_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
-    """Bottom Reply Keyboard shown on Help view (Get Task, Settings, Back to Menu)."""
+    """Bottom Reply Keyboard shown on About Bot view (Get Task, Settings, Back to Menu)."""
     labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
     return ReplyKeyboardMarkup(
         keyboard=[

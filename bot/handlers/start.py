@@ -4,6 +4,7 @@ Uses bottom Reply Keyboards (ReplyKeyboardMarkup) consistently instead of inline
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 
 from aiogram import Router, F
@@ -13,6 +14,7 @@ from aiogram.types import Message, CallbackQuery, URLInputFile
 
 from bot.api_client import api, APIError
 from bot.i18n import (
+    BTN_ABOUT_BOT,
     BTN_BACK_TO_MENU,
     BTN_CHANNEL,
     BTN_HELP,
@@ -20,8 +22,11 @@ from bot.i18n import (
     BTN_LANG_EN,
     BTN_SETTINGS,
     cache_user_lang,
+    format_rate,
+    format_usd_bdt,
     get_user_lang,
     normalize_lang,
+    parse_bdt_rate,
     set_user_lang,
     tr,
 )
@@ -248,9 +253,124 @@ async def btn_settings(message: Message) -> None:
     await _show_settings(message)
 
 
-# ── Help & Channel (bottom Reply Keyboards — zero inline buttons) ────────────
+# ── About Bot & Channel (bottom Reply Keyboards — zero inline buttons) ──────
 
-@router.message(Command("help"))
+def _parse_float(raw, default: float) -> float:
+    try:
+        if raw in (None, ""):
+            return default
+        return float(raw)
+    except (ValueError, TypeError):
+        return default
+
+
+def _parse_int(raw, default: int, minimum: int = 0) -> int:
+    try:
+        if raw in (None, ""):
+            return default
+        val = int(float(raw))
+        return val if val >= minimum else default
+    except (ValueError, TypeError):
+        return default
+
+
+def build_about_bot_text(lang: str, s: dict | None = None) -> str:
+    """Build the full localized 'About Bot / বট সম্পর্কে' guide with live rewards, rules, support & news channel."""
+    cfg = s if isinstance(s, dict) else {}
+    bdt_rate = parse_bdt_rate(cfg)
+    normal_rate = _parse_float(cfg.get("normal_rate"), 0.30)
+    two_fa_rate = _parse_float(cfg.get("two_fa_rate"), 0.50)
+    min_wd = _parse_float(cfg.get("min_withdrawal"), 5.00)
+    strike_limit = _parse_int(cfg.get("strike_limit"), 5, minimum=1)
+    rate_limit_min = _parse_int(cfg.get("submission_rate_limit_minutes"), 7, minimum=0)
+
+    normal_disp = format_usd_bdt(normal_rate, bdt_rate)
+    two_fa_disp = format_usd_bdt(two_fa_rate, bdt_rate)
+    min_wd_disp = format_usd_bdt(min_wd, bdt_rate)
+    rate_disp = format_rate(bdt_rate)
+
+    raw_support = str(cfg.get("support_username") or "").strip()
+    if raw_support:
+        sup_handle = raw_support if raw_support.startswith(("@", "http://", "https://")) else f"@{raw_support}"
+        support_en = html.escape(sup_handle)
+        support_bn = html.escape(sup_handle)
+    else:
+        support_en = "Not configured yet"
+        support_bn = "এখনো যুক্ত করা হয়নি"
+
+    raw_channel = str(cfg.get("news_channel") or cfg.get("channel_link") or "").strip()
+    if raw_channel:
+        safe_ch = html.escape(raw_channel)
+        if raw_channel.startswith(("http://", "https://")):
+            channel_en = f'<a href="{safe_ch}">{safe_ch}</a>'
+            channel_bn = channel_en
+        else:
+            ch_handle = safe_ch if safe_ch.startswith("@") else f"@{safe_ch}"
+            channel_en = ch_handle
+            channel_bn = ch_handle
+    else:
+        channel_en = "Not configured yet"
+        channel_bn = "এখনো যুক্ত করা হয়নি"
+
+    if rate_limit_min > 0:
+        rl_en = f"• 🚦 <b>Rate Limit:</b> Max <b>2 Gmail submissions</b> per rolling <b>{rate_limit_min}-minute</b> window (with a live remaining countdown if reached)."
+        rl_bn = f"• 🚦 <b>সাবমিশন লিমিট:</b> প্রতি রোলিং <b>{rate_limit_min} মিনিটে</b> সর্বোচ্চ <b>২টি জিমেইল</b> সাবমিট করা যাবে (লিমিট পূর্ণ হলে লাইভ কাউন্টডাউন দেখাবে)।"
+    else:
+        rl_en = "• 🚦 <b>Rate Limit:</b> Currently no submission cooldown window is active."
+        rl_bn = "• 🚦 <b>সাবমিশন লিমিট:</b> বর্তমানে কোনো সাবমিশন কুলডাউন লিমিট চালু নেই।"
+
+    return tr(
+        lang,
+        "ℹ️ <b>About Bot</b>\n\n"
+        "📌 <b>How It Works</b>\n"
+        "1️⃣ Tap <b>Get Task</b> and choose <b>Normal</b> or <b>2FA</b>.\n"
+        "2️⃣ Create the Gmail account using the exact provided email, password & recovery email.\n"
+        "3️⃣ Confirm and submit your completed account (add the 2FA key for 2FA tasks).\n"
+        "4️⃣ Track your last 7 days of submissions in <b>Profile</b> and <b>Withdraw</b> approved earnings!\n\n"
+        "💰 <b>Current Rewards & Rates</b>\n"
+        f"• 📄 Normal Task: <b>{normal_disp}</b>\n"
+        f"• 🔐 2FA Task: <b>{two_fa_disp}</b>\n"
+        f"• 💱 Exchange Rate: <b>$1 = {rate_disp}</b>\n"
+        f"• 📤 Min Withdrawal: <b>{min_wd_disp}</b>\n\n"
+        "⚠️ <b>Rules & Restrictions</b>\n"
+        "• ⏳ <b>10-Minute Expiry:</b> Every assigned task expires in <b>10 minutes</b> — submit before time runs out or start a new task.\n"
+        f"{rl_en}\n"
+        "• 🔒 <b>Cancel Policy:</b> You can tap <b>Cancel</b> before final submission, but once submitted to admin it is locked and cannot be cancelled.\n"
+        f"• 🚫 <b>Strikes & Auto-Ban:</b> Submit valid accounts only. Reaching <b>{strike_limit} consecutive strikes</b> automatically bans your account (approvals reset consecutive strikes). Fraud = permanent ban.\n\n"
+        "📞 <b>Support & Official Channel</b>\n"
+        f"• 🛟 Support: {support_en}\n"
+        f"• 📢 News Channel: {channel_en}\n\n"
+        "📋 <b>Commands</b>\n"
+        "/start — Main menu\n"
+        "/settings — Change language (English / বাংলা)\n"
+        "/about or /help — About Bot & rules",
+        "ℹ️ <b>বট সম্পর্কে</b>\n\n"
+        "📌 <b>কাজের নিয়মাবলী</b>\n"
+        "1️⃣ <b>কাজ নিন</b> বাটনে ট্যাপ করে <b>Normal</b> অথবা <b>2FA</b> কাজ বেছে নিন।\n"
+        "2️⃣ দেওয়া জিমেইল, পাসওয়ার্ড ও রিকভারি ইমেইল হুবহু ব্যবহার করে জিমেইল অ্যাকাউন্ট তৈরি করুন।\n"
+        "3️⃣ কাজ সম্পন্ন হলে কনফার্ম করে সাবমিট করুন (2FA কাজের ক্ষেত্রে 2FA কী দিন)।\n"
+        "4️⃣ <b>প্রোফাইল</b> থেকে গত ৭ দিনের হিস্ট্রি দেখুন এবং অ্যাপ্রুভ হলে <b>উত্তোলন</b> করুন!\n\n"
+        "💰 <b>বর্তমান রেট ও আয়</b>\n"
+        f"• 📄 Normal কাজ: <b>{normal_disp}</b>\n"
+        f"• 🔐 2FA কাজ: <b>{two_fa_disp}</b>\n"
+        f"• 💱 ডলার রেট: <b>$1 = {rate_disp}</b>\n"
+        f"• 📤 সর্বনিম্ন উত্তোলন: <b>{min_wd_disp}</b>\n\n"
+        "⚠️ <b>নিয়ম ও বিধিনিষেধ</b>\n"
+        "• ⏳ <b>১০ মিনিট সময়সীমা:</b> প্রতিটি কাজের মেয়াদ <b>১০ মিনিট</b> — সময়ের মধ্যে সাবমিট না করলে কাজটি এক্সপায়ার হয়ে যাবে।\n"
+        f"{rl_bn}\n"
+        "• 🔒 <b>বাতিল (Cancel) নিয়ম:</b> চূড়ান্ত সাবমিট করার আগে <b>বাতিল</b> করতে পারবেন; কিন্তু অ্যাডমিনের কাছে সাবমিট হয়ে গেলে তা লক হয়ে যাবে এবং বাতিল করা যাবে না।\n"
+        f"• 🚫 <b>স্ট্রাইক ও অটো-ব্যান:</b> শুধুমাত্র সঠিক অ্যাকাউন্ট সাবমিট করুন। পরপর <b>{strike_limit}টি স্ট্রাইক</b> পেলে অ্যাকাউন্ট স্বয়ংক্রিয়ভাবে ব্যান হয়ে যাবে (অ্যাপ্রুভ হলে স্ট্রাইক রিসেট হয়)। প্রতারণা = স্থায়ী ব্যান।\n\n"
+        "📞 <b>সাপোর্ট ও অফিসিয়াল চ্যানেল</b>\n"
+        f"• 🛟 সাপোর্ট: {support_bn}\n"
+        f"• 📢 নিউজ চ্যানেল: {channel_bn}\n\n"
+        "📋 <b>কমান্ডসমূহ</b>\n"
+        "/start — মূল মেনু\n"
+        "/settings — ভাষা পরিবর্তন করুন (English / বাংলা)\n"
+        "/about বা /help — বট সম্পর্কে ও নিয়মাবলী",
+    )
+
+
+@router.message(Command("about", "help"))
 async def cmd_help(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang_res, settings_res = await asyncio.gather(
@@ -259,52 +379,17 @@ async def cmd_help(message: Message) -> None:
         return_exceptions=True,
     )
     lang = lang_res if isinstance(lang_res, str) else "en"
-    strike_limit = 5
-    if isinstance(settings_res, dict):
-        raw_limit = settings_res.get("strike_limit")
-        if raw_limit not in (None, ""):
-            try:
-                parsed = int(float(raw_limit))
-                if parsed >= 1:
-                    strike_limit = parsed
-            except (ValueError, TypeError):
-                pass
-
-    text = tr(
-        lang,
-        "<b>ℹ️ How to use this bot</b>\n\n"
-        "1️⃣ <b>Get Task</b> — receive generated credentials & a recovery email\n"
-        "2️⃣ Create the Gmail account using that recovery email\n"
-        "3️⃣ <b>Submit</b> the completed account (Normal or 2FA)\n"
-        "4️⃣ Create unlimited more Gmails anytime — even while earlier submissions are pending!\n"
-        "5️⃣ <b>Withdraw</b> your earnings once approved!\n\n"
-        "📋 <b>Commands</b>\n"
-        "/start — Main menu\n"
-        "/settings — Change language (English / বাংলা)\n"
-        "/help — This help message\n\n"
-        "⚠️ <b>Rules</b>\n"
-        "• Submit valid accounts only\n"
-        f"• {strike_limit} consecutive strikes = automatic account ban\n"
-        "• Fraudulent activity = permanent ban",
-        "<b>ℹ️ এই বটটি যেভাবে ব্যবহার করবেন</b>\n\n"
-        "1️⃣ <b>কাজ নিন</b> — দেওয়া জিমেইল তথ্য ও রিকভারি ইমেইল নিন\n"
-        "2️⃣ ওই রিকভারি ইমেইল ব্যবহার করে নতুন জিমেইল অ্যাকাউন্ট তৈরি করুন\n"
-        "3️⃣ অ্যাকাউন্টটি <b>সাবমিট</b> করুন (নরমাল বা 2FA)\n"
-        "4️⃣ আগের সাবমিশন পেন্ডিং থাকলেও যেকোনো সময় আনলিমিটেড নতুন জিমেইল তৈরি ও সাবমিট করুন!\n"
-        "5️⃣ অনুমোদিত হলে আপনার আয় <b>উত্তোলন</b> করুন!\n\n"
-        "📋 <b>কমান্ডসমূহ</b>\n"
-        "/start — মূল মেনু\n"
-        "/settings — ভাষা পরিবর্তন করুন (English / বাংলা)\n"
-        "/help — সাহায্য মেসেজ\n\n"
-        "⚠️ <b>নিয়মাবলী</b>\n"
-        "• শুধুমাত্র সঠিক অ্যাকাউন্ট সাবমিট করুন\n"
-        f"• পরপর {strike_limit}টি স্ট্রাইক = অ্যাকাউন্ট স্বয়ংক্রিয়ভাবে ব্যান হবে\n"
-        "• প্রতারণামূলক কাজ = স্থায়ী ব্যান",
+    cfg = settings_res if isinstance(settings_res, dict) else {}
+    text = build_about_bot_text(lang, cfg)
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=help_reply_keyboard(lang),
     )
-    await message.answer(text, parse_mode="HTML", reply_markup=help_reply_keyboard(lang))
 
 
-@router.message(F.text.in_(BTN_HELP))
+@router.message(F.text.in_(BTN_ABOUT_BOT))
 async def btn_help(message: Message) -> None:
     await cmd_help(message)
 

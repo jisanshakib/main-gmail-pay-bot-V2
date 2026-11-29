@@ -129,7 +129,7 @@ MENU_LABELS = {
         "withdraw": "📤 Withdraw",
         "profile":  "👤 Profile",
         "channel":  "📢 Channel",
-        "help":     "ℹ️ Help",
+        "help":     "ℹ️ About Bot",
         "settings": "⚙️ Settings",
     },
     "bn": {
@@ -138,7 +138,7 @@ MENU_LABELS = {
         "withdraw": "📤 উত্তোলন",
         "profile":  "👤 প্রোফাইল",
         "channel":  "📢 চ্যানেল",
-        "help":     "ℹ️ সাহায্য",
+        "help":     "ℹ️ বট সম্পর্কে",
         "settings": "⚙️ সেটিংস",
     },
 }
@@ -148,7 +148,15 @@ BTN_BALANCE  = {MENU_LABELS["en"]["balance"],  MENU_LABELS["bn"]["balance"]}
 BTN_WITHDRAW = {MENU_LABELS["en"]["withdraw"], MENU_LABELS["bn"]["withdraw"]}
 BTN_PROFILE  = {MENU_LABELS["en"]["profile"],  MENU_LABELS["bn"]["profile"]}
 BTN_CHANNEL  = {MENU_LABELS["en"]["channel"],  MENU_LABELS["bn"]["channel"]}
-BTN_HELP     = {MENU_LABELS["en"]["help"],     MENU_LABELS["bn"]["help"]}
+BTN_HELP     = {
+    MENU_LABELS["en"]["help"],
+    MENU_LABELS["bn"]["help"],
+    "ℹ️ Help",
+    "ℹ️ সাহায্য",
+    "About Bot",
+    "বট সম্পর্কে",
+}
+BTN_ABOUT_BOT = BTN_HELP
 BTN_SETTINGS = {MENU_LABELS["en"]["settings"], MENU_LABELS["bn"]["settings"]}
 
 # Dynamic Task Reply Keyboard matching labels & prefixes (EN & BN)
