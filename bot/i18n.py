@@ -143,7 +143,7 @@ MENU_LABELS = {
     },
 }
 
-BTN_GET_TASK = {MENU_LABELS["en"]["get_task"], MENU_LABELS["bn"]["get_task"]}
+BTN_GET_TASK = {MENU_LABELS["en"]["get_task"], MENU_LABELS["bn"]["get_task"], "Get Task", "কাজ নিন"}
 BTN_BALANCE  = {MENU_LABELS["en"]["balance"],  MENU_LABELS["bn"]["balance"]}
 BTN_WITHDRAW = {MENU_LABELS["en"]["withdraw"], MENU_LABELS["bn"]["withdraw"]}
 BTN_PROFILE  = {MENU_LABELS["en"]["profile"],  MENU_LABELS["bn"]["profile"]}

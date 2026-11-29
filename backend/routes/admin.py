@@ -12,7 +12,12 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Qu
 from fastapi.responses import StreamingResponse
 
 from ..auth import create_access_token, get_current_admin, verify_password
-from ..cache import get_cached_settings, invalidate_settings_cache
+from ..cache import (
+    get_cached_settings,
+    invalidate_settings_cache,
+    invalidate_user_cache,
+    set_cached_settings,
+)
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
 from ..models import (
     AdminLogin,
@@ -250,6 +255,7 @@ def approve_submission(
         [rate, rate, rate, tg_id],
     )
     core.commit()
+    invalidate_user_cache(tg_id)
 
     bal_row = core.execute("SELECT main_balance FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
     new_balance = _safe_float(bal_row[0], 0.0) if bal_row else None
@@ -315,6 +321,7 @@ def reject_submission(
         )
         core.commit()
         _invalidate_bot_ban_cache(tg_id)
+    invalidate_user_cache(tg_id)
 
     reason = action.reason if action else None
     background_tasks.add_task(
@@ -392,6 +399,7 @@ def approve_withdrawal(
 
     db.execute("UPDATE withdrawals SET status = 'approved' WHERE id = ?", [withdrawal_id])
     db.commit()
+    invalidate_user_cache(_safe_int(telegram_id))
 
     background_tasks.add_task(
         notify_withdrawal_approved,
@@ -430,6 +438,7 @@ def reject_withdrawal(
         [refund, tg_id],
     )
     db.commit()
+    invalidate_user_cache(tg_id)
 
     bal_row = db.execute("SELECT main_balance FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
     new_balance = _safe_float(bal_row[0], 0.0) if bal_row else None
@@ -493,6 +502,7 @@ def ban_user(
         )
     db.commit()
     _invalidate_bot_ban_cache(telegram_id)
+    invalidate_user_cache(telegram_id)
     background_tasks.add_task(notify_ban_status, telegram_id, action.ban, action.reason)
     return MessageResponse(message=f"User {telegram_id} {'banned' if action.ban else 'unbanned (strikes reset)'}")
 
@@ -666,9 +676,14 @@ def upload_gmail_pool(bulk: GmailPoolBulkUpload, admin: dict = Depends(get_curre
 
 @router.get("/settings")
 def get_admin_settings(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
-    """Fetch all bot settings."""
+    """Fetch all bot settings (short-TTL cached, invalidated immediately on update)."""
+    cached = get_cached_settings()
+    if cached is not None:
+        return cached
     rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
-    return {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+    result = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+    set_cached_settings(result)
+    return result
 
 
 @router.post("/settings", response_model=MessageResponse)

@@ -15,9 +15,14 @@ from ..cache import (
     _MISSING,
     get_cached_settings,
     get_cached_user_lang,
+    get_cached_user_profile,
+    get_cached_user_submissions,
+    invalidate_user_cache,
     invalidate_user_lang_cache,
     set_cached_settings,
     set_cached_user_lang,
+    set_cached_user_profile,
+    set_cached_user_submissions,
 )
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
 from ..models import (
@@ -122,6 +127,7 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
         [user.telegram_id, user.username, now],
     )
     db.commit()
+    invalidate_user_cache(user.telegram_id)
     row = db.execute(
         "SELECT telegram_id, username, language, main_balance, pending_balance, "
         "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
@@ -175,6 +181,7 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
     )
     db.commit()
     invalidate_user_lang_cache(telegram_id)
+    invalidate_user_cache(telegram_id)
     set_cached_user_lang(telegram_id, lang)
 
     row = db.execute(
@@ -364,6 +371,7 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
         [rate, submission.telegram_id],
     )
     core.commit()
+    invalidate_user_cache(submission.telegram_id)
 
     return MessageResponse(message="Submission received successfully")
 
@@ -401,6 +409,7 @@ def withdraw_request(req: WithdrawalRequest, db=Depends(get_core_db)):
         [req.telegram_id, req.method, req.wallet_or_number, req.amount, now],
     )
     db.commit()
+    invalidate_user_cache(req.telegram_id)
     return MessageResponse(message="Withdrawal request submitted successfully")
 
 
@@ -418,7 +427,11 @@ def get_balance(telegram_id: int, db=Depends(get_core_db)):
 
 @router.get("/user-info/{telegram_id}", response_model=UserResponse)
 def get_user_info(telegram_id: int, db=Depends(get_core_db)):
-    """Get full user profile + stats + preferred language."""
+    """Get full user profile + stats + preferred language (15s per-user TTL cache, invalidated on mutations)."""
+    cached = get_cached_user_profile(telegram_id)
+    if cached is not None:
+        return UserResponse(**cached)
+
     ensure_gmail_schema(db)
     row = db.execute(
         "SELECT telegram_id, username, language, main_balance, pending_balance, "
@@ -428,18 +441,20 @@ def get_user_info(telegram_id: int, db=Depends(get_core_db)):
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
-    return UserResponse(
-        telegram_id=int(row[0]),
-        username=row[1],
-        language=row[2],
-        main_balance=_safe_float(row[3], 0.0),
-        pending_balance=_safe_float(row[4], 0.0),
-        total_completed_gmails=int(row[5] or 0),
-        total_strikes=int(row[6] or 0),
-        is_banned=bool(row[7]),
-        block_until=row[8],
-        created_at=row[9],
-    )
+    payload = {
+        "telegram_id": int(row[0]),
+        "username": row[1],
+        "language": row[2],
+        "main_balance": _safe_float(row[3], 0.0),
+        "pending_balance": _safe_float(row[4], 0.0),
+        "total_completed_gmails": int(row[5] or 0),
+        "total_strikes": int(row[6] or 0),
+        "is_banned": bool(row[7]),
+        "block_until": row[8],
+        "created_at": row[9],
+    }
+    set_cached_user_profile(telegram_id, payload)
+    return UserResponse(**payload)
 
 
 def _parse_utc_timestamp(raw) -> datetime | None:
@@ -466,7 +481,11 @@ def get_user_recent_submissions(
     days: int = Query(default=7, ge=1, le=90),
     gmail=Depends(get_gmail_db),
 ):
-    """Return a user's Gmail submissions from the last *days* (default 7 days), newest first."""
+    """Return a user's Gmail submissions from the last *days* (15s per-user TTL cache, invalidated on mutations)."""
+    cached = get_cached_user_submissions(telegram_id, int(days))
+    if cached is not None:
+        return [UserSubmissionHistoryItem(**item) for item in cached]
+
     ensure_gmail_schema(gmail)
     rows = gmail.execute(
         "SELECT id, submission_type, email, status, submitted_at "
@@ -477,7 +496,7 @@ def get_user_recent_submissions(
     ).fetchall() or []
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
-    recent: list[tuple[datetime, int, UserSubmissionHistoryItem]] = []
+    recent: list[tuple[datetime, int, dict]] = []
     for r in rows:
         dt = _parse_utc_timestamp(r[4])
         if dt is None or dt < cutoff:
@@ -486,14 +505,16 @@ def get_user_recent_submissions(
         recent.append((
             dt,
             sub_id,
-            UserSubmissionHistoryItem(
-                id=sub_id,
-                submission_type=str(r[1] or "normal").strip().lower(),
-                email=str(r[2] or "").strip(),
-                status=str(r[3] or "pending").strip().lower(),
-                submitted_at=None if r[4] is None else str(r[4]),
-            ),
+            {
+                "id": sub_id,
+                "submission_type": str(r[1] or "normal").strip().lower(),
+                "email": str(r[2] or "").strip(),
+                "status": str(r[3] or "pending").strip().lower(),
+                "submitted_at": None if r[4] is None else str(r[4]),
+            },
         ))
 
     recent.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [item[2] for item in recent]
+    items = [item[2] for item in recent]
+    set_cached_user_submissions(telegram_id, int(days), items)
+    return [UserSubmissionHistoryItem(**item) for item in items]

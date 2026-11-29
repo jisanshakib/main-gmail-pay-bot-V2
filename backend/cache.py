@@ -1,14 +1,15 @@
 """
-Thread-safe short-TTL in-memory cache for slow-changing backend configuration and user preferences.
-- Caches bot_settings (usd_to_bdt_rate, strike_limit, min_withdrawal, rates, channel/help text)
-  for 45s by default, and per-user language preference ('en'/'bn') for 60s by default.
-- Explicitly invalidated on every admin settings update or user language change, and also
-  propagates invalidation to the embedded Telegram bot process when co-hosted on Render.
-- NEVER used for live balances, live strike counts, or recent submission statuses.
+Thread-safe short-TTL in-memory cache for backend configuration and per-user read views.
+- Config cache (45s TTL): bot_settings (usd_to_bdt_rate, strike_limit, min_withdrawal, rates, channel/help).
+- Language cache (60s TTL): per-user language preference ('en'/'bn').
+- Profile & 7-day submission history caches (15s TTL): per-user read-only summaries, immediately
+  invalidated on every submission, withdrawal, approval, rejection, strike, ban, or balance change.
+- NEVER used for task assignment/locking, live financial/withdrawal validation, or live balance checks.
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import time
@@ -45,7 +46,6 @@ class ShortTTLCache:
             if len(self._store) >= self.max_size and key not in self._store:
                 self._evict_expired_locked()
                 if len(self._store) >= self.max_size:
-                    # Drop oldest key cleanly to stay bounded
                     oldest_key = next(iter(self._store))
                     self._store.pop(oldest_key, None)
             self._store[key] = (value, expires_at)
@@ -53,6 +53,12 @@ class ShortTTLCache:
     def invalidate(self, key: Any) -> None:
         with self._lock:
             self._store.pop(key, None)
+
+    def invalidate_where(self, predicate) -> None:
+        with self._lock:
+            to_drop = [k for k in self._store if predicate(k)]
+            for k in to_drop:
+                self._store.pop(k, None)
 
     def clear(self) -> None:
         with self._lock:
@@ -67,9 +73,13 @@ class ShortTTLCache:
 
 SETTINGS_TTL = float(os.getenv("SETTINGS_CACHE_TTL", "45"))
 LANG_TTL = float(os.getenv("LANG_CACHE_TTL", "60"))
+PROFILE_TTL = float(os.getenv("PROFILE_CACHE_TTL", "15"))
+SUBMISSIONS_TTL = float(os.getenv("SUBMISSIONS_CACHE_TTL", "15"))
 
 settings_cache = ShortTTLCache(default_ttl=SETTINGS_TTL, max_size=16)
 user_lang_cache = ShortTTLCache(default_ttl=LANG_TTL, max_size=10000)
+user_profile_cache = ShortTTLCache(default_ttl=PROFILE_TTL, max_size=10000)
+user_submissions_cache = ShortTTLCache(default_ttl=SUBMISSIONS_TTL, max_size=10000)
 
 _SETTINGS_KEY = "bot_settings_all"
 
@@ -111,3 +121,28 @@ def invalidate_user_lang_cache(telegram_id: int) -> None:
         invalidate_user_lang(tid)
     except Exception:
         pass
+
+
+def get_cached_user_profile(telegram_id: int) -> Optional[dict]:
+    val = user_profile_cache.get(int(telegram_id), _MISSING)
+    return copy.deepcopy(val) if isinstance(val, dict) else None
+
+
+def set_cached_user_profile(telegram_id: int, profile_data: dict) -> None:
+    user_profile_cache.set(int(telegram_id), copy.deepcopy(profile_data))
+
+
+def get_cached_user_submissions(telegram_id: int, days: int = 7) -> Optional[list[dict]]:
+    val = user_submissions_cache.get((int(telegram_id), int(days)), _MISSING)
+    return copy.deepcopy(val) if isinstance(val, list) else None
+
+
+def set_cached_user_submissions(telegram_id: int, days: int, items: list[dict]) -> None:
+    user_submissions_cache.set((int(telegram_id), int(days)), copy.deepcopy(items))
+
+
+def invalidate_user_cache(telegram_id: int) -> None:
+    """Immediately drop per-user profile and 7-day submission caches after any user/admin mutation."""
+    tid = int(telegram_id)
+    user_profile_cache.invalidate(tid)
+    user_submissions_cache.invalidate_where(lambda k: isinstance(k, tuple) and len(k) >= 1 and k[0] == tid)

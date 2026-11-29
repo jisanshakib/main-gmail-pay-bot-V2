@@ -42,12 +42,14 @@ class APIClient:
     # -- lifecycle ------------------------------------------------------------
 
     async def start(self) -> None:
+        self._settings_lock = asyncio.Lock()
         self._session = aiohttp.ClientSession(timeout=self._timeout)
 
     async def close(self) -> None:
         if self._session:
             await self._session.close()
             self._session = None
+        self._settings_lock = None
 
     # -- internal helpers -----------------------------------------------------
 
@@ -71,7 +73,11 @@ class APIClient:
                 async with self._session.request(  # type: ignore[union-attr]
                     method, url, json=json, params=params
                 ) as resp:
-                    body = await resp.json() if resp.content_type == "application/json" else {}
+                    if resp.content_type == "application/json":
+                        body = await resp.json()
+                    else:
+                        raw_text = await resp.text()
+                        body = {"detail": raw_text[:240]} if raw_text else {}
                     if resp.status >= 400:
                         detail = body.get("detail", "") if isinstance(body, dict) else str(body)
                         raise APIError(resp.status, detail)

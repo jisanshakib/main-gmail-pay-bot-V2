@@ -6,7 +6,7 @@ Unified permissions: both 'owner' and 'admin' roles have equal operational acces
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from ..auth import get_current_admin, hash_password, verify_password
-from ..cache import invalidate_settings_cache
+from ..cache import invalidate_settings_cache, invalidate_user_cache
 from ..database import get_core_db
 from ..models import (
     AdminCreate,
@@ -105,6 +105,7 @@ def adjust_balance(
 
     db.execute("UPDATE users SET main_balance = ? WHERE telegram_id = ?", [new_balance, adjustment.telegram_id])
     db.commit()
+    invalidate_user_cache(adjustment.telegram_id)
     background_tasks.add_task(
         notify_balance_adjusted,
         adjustment.telegram_id,
