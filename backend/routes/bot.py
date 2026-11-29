@@ -39,6 +39,8 @@ from ..models import (
 
 router = APIRouter(prefix="/api/bot", tags=["bot"])
 
+TASK_EXPIRY_SECONDS = 600  # 10 minutes
+
 _FIRST_NAMES = [
     "alex", "emma", "liam", "olivia", "noah", "ava", "ethan", "sophia",
     "lucas", "mia", "mason", "amelia", "logan", "harper", "james", "ella",
@@ -271,7 +273,9 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
         )
 
     rec_id, recovery_email = rec_row[0], str(rec_row[1]).strip()
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    expires_iso = (now_dt + timedelta(seconds=TASK_EXPIRY_SECONDS)).isoformat()
     gmail.execute(
         "UPDATE recovery_emails "
         "SET usage_count = COALESCE(usage_count, 0) + 1, last_used_at = ? "
@@ -288,6 +292,8 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
         recovery_email=recovery_email,
         first_name=first_name,
         last_name=last_name,
+        assigned_at=now_iso,
+        expires_at=expires_iso,
     )
 
 
@@ -311,6 +317,17 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
         raise HTTPException(status_code=400, detail="Password is required")
     if sub_type == "2fa" and not secret_key_2fa:
         raise HTTPException(status_code=400, detail="secret_key_2fa is required for 2fa submissions")
+
+    # Enforce 10-minute task expiry server-side when assigned_at is supplied
+    if submission.assigned_at:
+        assigned_dt = _parse_utc_timestamp(submission.assigned_at)
+        if assigned_dt is not None:
+            elapsed = (datetime.now(timezone.utc) - assigned_dt).total_seconds()
+            if elapsed > TASK_EXPIRY_SECONDS:
+                raise HTTPException(
+                    status_code=410,
+                    detail="This task has expired. Please get a new task to continue.",
+                )
 
     # Check user exists and is not banned/restricted (unlimited pending submissions allowed)
     user = core.execute(

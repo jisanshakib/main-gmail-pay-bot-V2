@@ -151,6 +151,28 @@ BTN_CHANNEL  = {MENU_LABELS["en"]["channel"],  MENU_LABELS["bn"]["channel"]}
 BTN_HELP     = {MENU_LABELS["en"]["help"],     MENU_LABELS["bn"]["help"]}
 BTN_SETTINGS = {MENU_LABELS["en"]["settings"], MENU_LABELS["bn"]["settings"]}
 
+# Dynamic Task Reply Keyboard matching labels & prefixes (EN & BN)
+TASK_NORMAL_PREFIXES = ("📄 Normal Task", "📄 Normal কাজ")
+TASK_2FA_PREFIXES = ("🔐 2FA Task", "🔐 2FA কাজ")
+BTN_TASK_READY_CONFIRM = {
+    "✅ Confirm If Everything Is Ready",
+    "✅ সবকিছু ঠিক থাকলে কনফার্ম করুন",
+}
+BTN_TASK_FINAL_SUBMIT = {
+    "✅ Confirm & Submit",
+    "✅ নিশ্চিত ও সাবমিট করুন",
+}
+BTN_TASK_EDIT_2FA = {
+    "✏️ Change 2FA Key",
+    "✏️ 2FA কী পরিবর্তন করুন",
+}
+BTN_TASK_CANCEL = {
+    "❌ Cancel",
+    "❌ বাতিল",
+    "Cancel",
+    "বাতিল",
+}
+
 
 def tr(lang: str, en_text: str, bn_text: str) -> str:
     """Return Bangla text when lang == 'bn', otherwise English."""

@@ -98,6 +98,7 @@ class SubmissionCreate(BaseModel):
     password: str
     recovery_email: Optional[str] = None
     secret_key_2fa: Optional[str] = None
+    assigned_at: Optional[str] = None
 
 
 class SubmissionAction(BaseModel):
@@ -229,6 +230,8 @@ class AssignTaskResponse(BaseModel):
     recovery_email: str
     first_name: Optional[str] = None
     last_name: Optional[str] = None
+    assigned_at: Optional[str] = None
+    expires_at: Optional[str] = None
 
 
 class BalanceResponse(BaseModel):

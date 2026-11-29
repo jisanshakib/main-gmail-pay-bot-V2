@@ -42,7 +42,85 @@ def language_selection_keyboard(show_back: bool = False, lang: str = "en") -> In
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ── Submission type & clean task confirmation keyboards ──────────────────────
+# ── Dynamic Bottom Reply Keyboards for Active Task Steps ─────────────────────
+
+def task_type_reply_keyboard(
+    lang: str,
+    normal_reward_display: str,
+    two_fa_reward_display: str,
+) -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard for Step 1: Normal & 2FA task buttons showing live USD + BDT earnings + Cancel."""
+    normal_btn = tr(
+        lang,
+        f"📄 Normal Task — {normal_reward_display}",
+        f"📄 Normal কাজ — {normal_reward_display}",
+    )
+    two_fa_btn = tr(
+        lang,
+        f"🔐 2FA Task — {two_fa_reward_display}",
+        f"🔐 2FA কাজ — {two_fa_reward_display}",
+    )
+    cancel_btn = tr(lang, "❌ Cancel", "❌ বাতিল")
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=normal_btn)],
+            [KeyboardButton(text=two_fa_btn)],
+            [KeyboardButton(text=cancel_btn)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def task_ready_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard for Normal task review step + Cancel."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(
+                    text=tr(
+                        lang,
+                        "✅ Confirm If Everything Is Ready",
+                        "✅ সবকিছু ঠিক থাকলে কনফার্ম করুন",
+                    )
+                )
+            ],
+            [KeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল"))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def task_2fa_key_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard while awaiting the 2FA secret key + Cancel."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল"))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def task_final_confirm_reply_keyboard(lang: str = "en", allow_edit_2fa: bool = False) -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard for final confirmation step + Cancel (before submitting to admin)."""
+    rows = [
+        [KeyboardButton(text=tr(lang, "✅ Confirm & Submit", "✅ নিশ্চিত ও সাবমিট করুন"))],
+    ]
+    if allow_edit_2fa:
+        rows.append([
+            KeyboardButton(text=tr(lang, "✏️ Change 2FA Key", "✏️ 2FA কী পরিবর্তন করুন"))
+        ])
+    rows.append([KeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল"))])
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+# ── Legacy inline task keyboards (preserved for backwards-compatible imports) ─
 
 def submission_type_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -62,7 +140,7 @@ def submission_type_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
 
 
 def task_ready_confirm_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
-    """Clean single inline confirmation button on the generated Gmail task card."""
+    """Legacy inline keyboard (kept for backwards-compatible imports)."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -80,7 +158,7 @@ def task_ready_confirm_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
 
 
 def task_final_confirm_keyboard(lang: str = "en", allow_edit_2fa: bool = False) -> InlineKeyboardMarkup:
-    """Final certainty-check confirmation keyboard (no Cancel clutter)."""
+    """Legacy inline keyboard (kept for backwards-compatible imports)."""
     rows = [
         [
             InlineKeyboardButton(

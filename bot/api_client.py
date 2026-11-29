@@ -165,6 +165,7 @@ class APIClient:
         password: str,
         recovery_email: str | None = None,
         secret_key_2fa: str | None = None,
+        assigned_at: str | None = None,
     ) -> dict:
         """Submit a completed account (normal or 2fa)."""
         payload: dict[str, Any] = {
@@ -177,6 +178,8 @@ class APIClient:
             payload["recovery_email"] = recovery_email
         if secret_key_2fa:
             payload["secret_key_2fa"] = secret_key_2fa
+        if assigned_at:
+            payload["assigned_at"] = assigned_at
         return await self._request("POST", "/api/bot/submit", json=payload)
 
     async def request_withdrawal(

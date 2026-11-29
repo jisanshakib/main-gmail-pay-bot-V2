@@ -65,6 +65,9 @@ class Settings:
     FSM_TIMEOUT_SECONDS: int = field(
         default_factory=lambda: int(os.getenv("FSM_TIMEOUT_SECONDS", "600"))
     )
+    TASK_EXPIRY_SECONDS: int = field(
+        default_factory=lambda: int(os.getenv("TASK_EXPIRY_SECONDS", "600"))
+    )
 
     # Short-TTL cache durations (seconds) for slow-changing config & user preferences
     BAN_CACHE_TTL: int = field(
