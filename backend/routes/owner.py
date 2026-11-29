@@ -37,6 +37,14 @@ def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_cur
                 val = str(num_i)
             except ValueError:
                 raise HTTPException(status_code=400, detail="strike_limit must be a valid integer")
+        elif key == "submission_rate_limit_minutes":
+            try:
+                num_m = int(float(val))
+                if num_m < 0 or num_m > 1440:
+                    raise HTTPException(status_code=400, detail="submission_rate_limit_minutes must be between 0 and 1440")
+                val = str(num_m)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="submission_rate_limit_minutes must be a valid integer")
         elif key in numeric_non_negative:
             try:
                 num = float(val)

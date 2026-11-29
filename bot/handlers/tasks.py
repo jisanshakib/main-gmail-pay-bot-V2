@@ -175,6 +175,48 @@ def _expiry_hint_line(lang: str) -> str:
     )
 
 
+def _format_wait_duration(remaining_seconds: int, lang: str) -> str:
+    """Format exact remaining wait time in minutes & seconds (localized for EN & BN)."""
+    total = max(1, int(remaining_seconds))
+    mins, secs = divmod(total, 60)
+    if lang == "bn":
+        parts = []
+        if mins > 0:
+            parts.append(f"{_to_bn_digits(mins)} মিনিট")
+        if secs > 0 or not parts:
+            parts.append(f"{_to_bn_digits(secs)} সেকেন্ড")
+        return " ".join(parts)
+    parts = []
+    if mins > 0:
+        parts.append(f"{mins} minute{'s' if mins != 1 else ''}")
+    if secs > 0 or not parts:
+        parts.append(f"{secs} second{'s' if secs != 1 else ''}")
+    return " ".join(parts)
+
+
+def _is_submission_rate_limit_error(err: APIError) -> bool:
+    return err.status == 429 or (isinstance(err.data, dict) and err.data.get("code") == "submission_rate_limit")
+
+
+def _format_rate_limit_notice(err: APIError, lang: str) -> str:
+    """Build exact localized Bangla/English rate-limit wait message showing live remaining time."""
+    info = err.data if isinstance(err.data, dict) else {}
+    rem_sec = int(info.get("remaining_seconds") or 60)
+    win_min = int(info.get("window_minutes") or 7)
+    max_subs = int(info.get("max_submissions") or 2)
+    wait_str = _format_wait_duration(rem_sec, lang)
+
+    return tr(
+        lang,
+        "⏳ <b>Submission Rate Limit Reached</b>\n\n"
+        f"You can submit up to <b>{max_subs}</b> Gmails every <b>{win_min} minute{'s' if win_min != 1 else ''}</b>.\n"
+        f"🕒 Please wait <b>{wait_str}</b> before starting or submitting your next Gmail.",
+        "⏳ <b>সাবমিশন লিমিট পূর্ণ হয়েছে</b>\n\n"
+        f"প্রতি <b>{_to_bn_digits(win_min)} মিনিটে</b> সর্বোচ্চ <b>{_to_bn_digits(max_subs)}টি</b> জিমেইল সাবমিট করা যায়।\n"
+        f"🕒 পরবর্তী জিমেইল কাজের জন্য অনুগ্রহ করে <b>{wait_str}</b> অপেক্ষা করুন।",
+    )
+
+
 def _is_task_expired(data: dict) -> bool:
     """Return True if the active task was assigned more than TASK_EXPIRY_SECONDS (600s) ago."""
     ttl = _task_expiry_seconds()
@@ -344,6 +386,13 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
         normal_reward_str, two_fa_reward_str, _bdt_rate = _compute_reward_strings(bot_settings)
 
         if isinstance(task_res, APIError):
+            if _is_submission_rate_limit_error(task_res):
+                await message.answer(
+                    _format_rate_limit_notice(task_res, lang),
+                    parse_mode="HTML",
+                    reply_markup=main_menu_keyboard(lang),
+                )
+                return
             error_text = task_res.detail or tr(
                 lang,
                 "Unable to assign a task right now.",
@@ -786,6 +835,15 @@ async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
     except APIError as exc:
         if exc.status == 410 or "expired" in (exc.detail or "").lower():
             await _handle_expired_task(message, state, lang)
+            return
+        if _is_submission_rate_limit_error(exc):
+            await state.clear()
+            await _cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id)
+            await message.answer(
+                _format_rate_limit_notice(exc, lang),
+                parse_mode="HTML",
+                reply_markup=main_menu_keyboard(lang),
+            )
             return
         await state.clear()
         await _cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id)

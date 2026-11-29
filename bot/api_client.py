@@ -17,9 +17,10 @@ logger = logging.getLogger(__name__)
 class APIError(Exception):
     """Raised when the backend returns a non-2xx status."""
 
-    def __init__(self, status: int, detail: str = ""):
+    def __init__(self, status: int, detail: str = "", data: Optional[dict] = None):
         self.status = status
         self.detail = detail
+        self.data = data or {}
         super().__init__(f"API {status}: {detail}")
 
 
@@ -43,7 +44,8 @@ class APIClient:
 
     async def start(self) -> None:
         self._settings_lock = asyncio.Lock()
-        self._session = aiohttp.ClientSession(timeout=self._timeout)
+        connector = aiohttp.TCPConnector(limit=64, ttl_dns_cache=300, keepalive_timeout=60)
+        self._session = aiohttp.ClientSession(timeout=self._timeout, connector=connector)
 
     async def close(self) -> None:
         if self._session:
@@ -79,8 +81,11 @@ class APIClient:
                         raw_text = await resp.text()
                         body = {"detail": raw_text[:240]} if raw_text else {}
                     if resp.status >= 400:
-                        detail = body.get("detail", "") if isinstance(body, dict) else str(body)
-                        raise APIError(resp.status, detail)
+                        raw_detail = body.get("detail", "") if isinstance(body, dict) else str(body)
+                        if isinstance(raw_detail, dict):
+                            msg = str(raw_detail.get("message") or raw_detail.get("detail") or "")
+                            raise APIError(resp.status, msg, data=raw_detail)
+                        raise APIError(resp.status, str(raw_detail))
                     return body
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_exc = exc

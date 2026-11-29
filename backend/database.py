@@ -431,6 +431,7 @@ DEFAULT_SETTINGS = {
     "min_withdrawal": "5.00",
     "usd_to_bdt_rate": "125.00",
     "strike_limit": "5",
+    "submission_rate_limit_minutes": "7",
 }
 
 

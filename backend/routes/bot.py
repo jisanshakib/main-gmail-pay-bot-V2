@@ -3,6 +3,7 @@ Bot-facing API endpoints.
 Called by the Telegram bot to register users, assign persistent recovery-email tasks, submit work, etc.
 """
 
+import math
 import random
 import re
 import secrets
@@ -40,6 +41,75 @@ from ..models import (
 router = APIRouter(prefix="/api/bot", tags=["bot"])
 
 TASK_EXPIRY_SECONDS = 600  # 10 minutes
+MAX_SUBMISSIONS_PER_WINDOW = 2
+DEFAULT_RATE_LIMIT_MINUTES = 7
+
+
+def _get_submission_rate_limit_minutes(core_db) -> int:
+    """Read admin-configured submission rate-limit window (minutes) from short-TTL cache or DB (default 7)."""
+    cached = get_cached_settings()
+    if cached is not None and cached.get("submission_rate_limit_minutes") not in (None, ""):
+        try:
+            val = int(float(str(cached["submission_rate_limit_minutes"]).strip()))
+            return max(0, val)
+        except (ValueError, TypeError):
+            pass
+    try:
+        row = core_db.execute(
+            "SELECT key_value FROM bot_settings WHERE key_name = 'submission_rate_limit_minutes'"
+        ).fetchone()
+        if row and row[0] is not None and str(row[0]).strip() != "":
+            val = int(float(str(row[0]).strip()))
+            return max(0, val)
+    except Exception:
+        pass
+    return DEFAULT_RATE_LIMIT_MINUTES
+
+
+def _check_submission_rate_limit(telegram_id: int, core_db, gmail_db) -> None:
+    """Enforce max 2 Gmail submissions per user within the rolling N-minute window.
+    Raises HTTP 429 with exact remaining_seconds until the oldest of the 2 recent submissions exits the window."""
+    window_minutes = _get_submission_rate_limit_minutes(core_db)
+    if window_minutes <= 0:
+        return
+
+    window_seconds = window_minutes * 60
+    rows = gmail_db.execute(
+        "SELECT submitted_at FROM submissions "
+        "WHERE telegram_id = ? "
+        "ORDER BY COALESCE(submitted_at, '') DESC, id DESC LIMIT 10",
+        [telegram_id],
+    ).fetchall() or []
+
+    now_utc = datetime.now(timezone.utc)
+    active_dts: list[datetime] = []
+    for r in rows:
+        dt = _parse_utc_timestamp(r[0])
+        if dt is None:
+            continue
+        elapsed = (now_utc - dt).total_seconds()
+        if elapsed < window_seconds:
+            active_dts.append(dt)
+
+    if len(active_dts) >= MAX_SUBMISSIONS_PER_WINDOW:
+        active_dts.sort(reverse=True)
+        oldest_of_recent = active_dts[MAX_SUBMISSIONS_PER_WINDOW - 1]
+        unlock_at = oldest_of_recent + timedelta(seconds=window_seconds)
+        remaining_seconds = max(1, int(math.ceil((unlock_at - now_utc).total_seconds())))
+        mins, secs = divmod(remaining_seconds, 60)
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "submission_rate_limit",
+                "remaining_seconds": remaining_seconds,
+                "window_minutes": window_minutes,
+                "max_submissions": MAX_SUBMISSIONS_PER_WINDOW,
+                "message": (
+                    f"Submission limit reached: max {MAX_SUBMISSIONS_PER_WINDOW} Gmails per "
+                    f"{window_minutes} minute(s). Please wait {mins}m {secs}s."
+                ),
+            },
+        )
 
 _FIRST_NAMES = [
     "alex", "emma", "liam", "olivia", "noah", "ava", "ethan", "sophia",
@@ -258,7 +328,10 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
         core.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [telegram_id])
         core.commit()
 
-    # Unlimited task creation is allowed even while previous submissions are pending review.
+    # Enforce per-user rolling submission rate limit (max 2 Gmails per configured N-minute window)
+    _check_submission_rate_limit(telegram_id, core, gmail)
+
+    # Unlimited pending tasks allowed up to the rolling rate-limit window.
     # Pick an active persistent recovery email (least-used first for even rotation).
     # Recovery emails stay permanently active and reusable — they are NOT consumed on assignment.
     rec_row = gmail.execute(
@@ -358,6 +431,9 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
             pass
         core.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [submission.telegram_id])
         core.commit()
+
+    # Enforce per-user rolling submission rate limit (max 2 Gmails per configured N-minute window)
+    _check_submission_rate_limit(submission.telegram_id, core, gmail)
 
     # Insert submission — UNIQUE constraint on email prevents duplicates
     try:
