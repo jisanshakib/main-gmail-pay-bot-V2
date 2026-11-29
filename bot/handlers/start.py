@@ -1,4 +1,5 @@
-"""/start, /help, /settings, and per-user language selection handlers (English & Bangla)."""
+"""/start, /help, /settings, Channel, Back-to-Menu, and per-user language selection handlers (English & Bangla).
+Uses bottom Reply Keyboards (ReplyKeyboardMarkup) consistently instead of inline buttons below messages."""
 
 from __future__ import annotations
 
@@ -6,13 +7,17 @@ import asyncio
 import logging
 
 from aiogram import Router, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, StateFilter
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery, URLInputFile
 
 from bot.api_client import api, APIError
 from bot.i18n import (
+    BTN_BACK_TO_MENU,
     BTN_CHANNEL,
     BTN_HELP,
+    BTN_LANG_BN,
+    BTN_LANG_EN,
     BTN_SETTINGS,
     cache_user_lang,
     get_user_lang,
@@ -21,8 +26,9 @@ from bot.i18n import (
     tr,
 )
 from bot.keyboards import (
-    back_to_menu_keyboard,
-    language_selection_keyboard,
+    back_to_menu_reply_keyboard,
+    help_reply_keyboard,
+    language_reply_keyboard,
     main_menu_keyboard,
 )
 
@@ -31,7 +37,7 @@ router = Router(name="start")
 
 
 async def _send_landing(message: Message, lang: str) -> None:
-    """Build and send the localized dynamic landing page."""
+    """Build and send the localized dynamic landing page with the standard bottom main menu."""
     try:
         s = await api.get_settings()
     except Exception:
@@ -91,8 +97,9 @@ async def _send_landing(message: Message, lang: str) -> None:
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_keyboard(lang))
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
+@router.message(StateFilter("*"), CommandStart())
+async def cmd_start(message: Message, state: FSMContext) -> None:
+    await state.clear()
     tg_id = message.from_user.id  # type: ignore[union-attr]
     username = message.from_user.username  # type: ignore[union-attr]
 
@@ -107,17 +114,17 @@ async def cmd_start(message: Message) -> None:
         logger.error("register_user unexpected error: %s", exc)
 
     if not user_lang:
-        # Brand-new user (or language not selected yet) — prompt in BOTH Bangla and English first
+        # Brand-new user — prompt in BOTH Bangla and English using bottom Reply Keyboard
         prompt = (
             "🌐 <b>আপনি কোন ভাষা ব্যবহার করতে যাচ্ছেন?</b>\n"
             "<b>Which language do you want to use?</b>\n\n"
-            "দয়া করে নিচ থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
-            "Please select your preferred language below:"
+            "দয়া করে নিচের মেনু থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
+            "Please select your preferred language from the bottom menu:"
         )
         await message.answer(
             prompt,
             parse_mode="HTML",
-            reply_markup=language_selection_keyboard(show_back=False),
+            reply_markup=language_reply_keyboard(show_back=False),
         )
         return
 
@@ -125,8 +132,58 @@ async def cmd_start(message: Message) -> None:
     await _send_landing(message, user_lang)
 
 
-# ── Language selection callback ──────────────────────────────────────────────
+# ── Back to Main Menu (bottom Reply Keyboard button) ─────────────────────────
 
+@router.message(StateFilter("*"), F.text.in_(BTN_BACK_TO_MENU))
+async def btn_back_to_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    tg_id = message.from_user.id  # type: ignore[union-attr]
+    lang = await get_user_lang(tg_id)
+    await message.answer(
+        tr(
+            lang,
+            "🏠 <b>Main Menu</b>\nChoose an option from the bottom menu:",
+            "🏠 <b>মূল মেনু</b>\nনিচের মেনু থেকে একটি অপশন বেছে নিন:",
+        ),
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard(lang),
+    )
+
+
+# ── Language selection via bottom Reply Keyboard ─────────────────────────────
+
+async def _apply_language_choice(message: Message, chosen: str) -> None:
+    tg_id = message.from_user.id  # type: ignore[union-attr]
+    try:
+        lang = await set_user_lang(tg_id, chosen)
+    except Exception as exc:
+        logger.error("set_user_lang failed for %s: %s", tg_id, exc)
+        await message.answer(
+            "⚠️ Could not save language. Please try again.",
+            reply_markup=language_reply_keyboard(show_back=True),
+        )
+        return
+
+    confirm_text = tr(
+        lang,
+        "✅ <b>Language updated to English!</b>\nYour menu and messages are now in English.",
+        "✅ <b>ভাষা বাংলায় পরিবর্তন করা হয়েছে!</b>\nএখন থেকে আপনার মেনু এবং মেসেজ বাংলায় দেখাবে।",
+    )
+    await message.answer(confirm_text, parse_mode="HTML", reply_markup=main_menu_keyboard(lang))
+    await _send_landing(message, lang)
+
+
+@router.message(F.text.in_(BTN_LANG_EN))
+async def btn_lang_english(message: Message) -> None:
+    await _apply_language_choice(message, "en")
+
+
+@router.message(F.text.in_(BTN_LANG_BN))
+async def btn_lang_bangla(message: Message) -> None:
+    await _apply_language_choice(message, "bn")
+
+
+# Legacy inline language callback (for older messages prior to Reply Keyboard update)
 @router.callback_query(F.data.startswith("set_lang:"))
 async def cb_set_language(callback: CallbackQuery) -> None:
     tg_id = callback.from_user.id
@@ -156,7 +213,7 @@ async def cb_set_language(callback: CallbackQuery) -> None:
     await _send_landing(callback.message, lang)  # type: ignore[arg-type]
 
 
-# ── Settings menu (bottom of main menu & /settings) ──────────────────────────
+# ── Settings menu (bottom Reply Keyboard — zero inline buttons) ──────────────
 
 async def _show_settings(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
@@ -167,17 +224,17 @@ async def _show_settings(message: Message) -> None:
         lang,
         f"⚙️ <b>Settings</b>\n\n"
         f"🌐 <b>Current Language:</b> {current_name}\n\n"
-        "Choose your preferred language below.\n"
+        "Choose your preferred language from the bottom menu.\n"
         "<i>This setting applies only to your account.</i>",
         f"⚙️ <b>সেটিংস</b>\n\n"
         f"🌐 <b>বর্তমান ভাষা:</b> {current_name}\n\n"
-        "নিচ থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
+        "নিচের মেনু থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
         "<i>এই পরিবর্তন শুধুমাত্র আপনার অ্যাকাউন্টের জন্য প্রযোজ্য।</i>",
     )
     await message.answer(
         text,
         parse_mode="HTML",
-        reply_markup=language_selection_keyboard(show_back=True, lang=lang),
+        reply_markup=language_reply_keyboard(show_back=True, lang=lang),
     )
 
 
@@ -191,7 +248,7 @@ async def btn_settings(message: Message) -> None:
     await _show_settings(message)
 
 
-# ── Help & Channel ───────────────────────────────────────────────────────────
+# ── Help & Channel (bottom Reply Keyboards — zero inline buttons) ────────────
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
@@ -244,7 +301,7 @@ async def cmd_help(message: Message) -> None:
         f"• পরপর {strike_limit}টি স্ট্রাইক = অ্যাকাউন্ট স্বয়ংক্রিয়ভাবে ব্যান হবে\n"
         "• প্রতারণামূলক কাজ = স্থায়ী ব্যান",
     )
-    await message.answer(text, parse_mode="HTML", reply_markup=main_menu_keyboard(lang))
+    await message.answer(text, parse_mode="HTML", reply_markup=help_reply_keyboard(lang))
 
 
 @router.message(F.text.in_(BTN_HELP))
@@ -272,16 +329,16 @@ async def btn_channel(message: Message) -> None:
                 f"📢 <b>আমাদের চ্যানেলে যোগ দিন:</b>\n<a href=\"{link}\">{link}</a>",
             ),
             parse_mode="HTML",
-            reply_markup=back_to_menu_keyboard(lang),
+            reply_markup=back_to_menu_reply_keyboard(lang),
         )
     else:
         await message.answer(
             tr(lang, "📢 No channel link configured yet.", "📢 এখনো কোনো চ্যানেল লিংক যুক্ত করা হয়নি।"),
-            reply_markup=back_to_menu_keyboard(lang),
+            reply_markup=back_to_menu_reply_keyboard(lang),
         )
 
 
-# Back to menu callback handler (shared)
+# Legacy inline Back to Menu callback (for older messages prior to Reply Keyboard update)
 @router.callback_query(F.data == "back_to_menu")
 async def cb_back_to_menu(callback: CallbackQuery) -> None:
     await callback.answer()

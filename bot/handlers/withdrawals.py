@@ -1,4 +1,5 @@
-"""Localized Withdrawal flow with FSM, dynamic min_withdrawal, and USD + BDT display (English & Bangla)."""
+"""Localized Withdrawal flow with FSM, dynamic min_withdrawal, and USD + BDT display (English & Bangla).
+Uses bottom Reply Keyboards (ReplyKeyboardMarkup) across every step instead of inline buttons."""
 
 from __future__ import annotations
 
@@ -6,13 +7,18 @@ import asyncio
 import logging
 
 from aiogram import Router, F
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message
 
 from bot.api_client import api, APIError
 from bot.i18n import (
+    BTN_TASK_CANCEL,
+    BTN_WD_CONFIRM,
+    BTN_WD_EDIT,
     BTN_WITHDRAW,
+    WD_METHOD_TEXT_TO_CODE,
     format_bdt,
     format_rate,
     format_usd_bdt,
@@ -21,11 +27,11 @@ from bot.i18n import (
     tr,
 )
 from bot.keyboards import (
-    back_to_menu_keyboard,
-    cancel_keyboard,
-    confirm_keyboard,
+    back_to_menu_reply_keyboard,
     main_menu_keyboard,
-    withdrawal_method_keyboard,
+    withdrawal_cancel_reply_keyboard,
+    withdrawal_confirm_reply_keyboard,
+    withdrawal_method_reply_keyboard,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,6 +59,20 @@ def _parse_float(val, default: float = 0.0) -> float:
         return default
 
 
+# ── Cancel inside WithdrawalFSM (restores standard main menu) ───────────────
+
+@router.message(StateFilter(WithdrawalFSM), F.text.in_(BTN_TASK_CANCEL))
+async def msg_wd_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    tg_id = message.from_user.id  # type: ignore[union-attr]
+    lang = await get_user_lang(tg_id)
+    await message.answer(
+        tr(lang, "❌ Withdrawal cancelled. Returning to main menu.", "❌ উত্তোলন বাতিল করা হয়েছে। মূল মেনুতে ফিরে যাওয়া হয়েছে।"),
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard(lang),
+    )
+
+
 # ── Entry point ─────────────────────────────────────────────────────────────
 
 @router.message(F.text.in_(BTN_WITHDRAW))
@@ -70,7 +90,8 @@ async def btn_withdraw(message: Message, state: FSMContext) -> None:
 
     if isinstance(bal_res, BaseException) or not isinstance(bal_res, dict):
         await message.answer(
-            tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।")
+            tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
+            reply_markup=main_menu_keyboard(lang),
         )
         return
 
@@ -99,7 +120,7 @@ async def btn_withdraw(message: Message, state: FSMContext) -> None:
                 "আগে কাজ সম্পন্ন করে আয় করুন!",
             ),
             parse_mode="HTML",
-            reply_markup=back_to_menu_keyboard(lang),
+            reply_markup=back_to_menu_reply_keyboard(lang),
         )
         return
 
@@ -119,7 +140,7 @@ async def btn_withdraw(message: Message, state: FSMContext) -> None:
                 "সর্বনিম্ন সীমায় পৌঁছাতে আরও কাজ সম্পন্ন করুন।",
             ),
             parse_mode="HTML",
-            reply_markup=back_to_menu_keyboard(lang),
+            reply_markup=back_to_menu_reply_keyboard(lang),
         )
         return
 
@@ -135,26 +156,38 @@ async def btn_withdraw(message: Message, state: FSMContext) -> None:
             f"💵 Available: <b>{bal_str}</b>\n"
             f"📌 Minimum withdrawal: <b>{min_str}</b>\n"
             f"💱 Exchange Rate: <b>{rate_str} / $1</b>\n\n"
-            "Choose a withdrawal method:",
+            "Choose a withdrawal method from the bottom menu:",
             "📤 <b>টাকা উত্তোলন</b>\n\n"
             f"💵 মূল ব্যালেন্স: <b>{bal_str}</b>\n"
             f"📌 সর্বনিম্ন উত্তোলন: <b>{min_str}</b>\n"
             f"💱 বিনিময় হার: <b>{rate_str} / $1</b>\n\n"
-            "উত্তোলনের মাধ্যম বেছে নিন:",
+            "নিচের মেনু থেকে উত্তোলনের মাধ্যম বেছে নিন:",
         ),
         parse_mode="HTML",
-        reply_markup=withdrawal_method_keyboard(lang),
+        reply_markup=withdrawal_method_reply_keyboard(lang),
     )
     await state.set_state(WithdrawalFSM.choosing_method)
 
 
-# ── Method selection ────────────────────────────────────────────────────────
+# ── Method selection (via bottom Reply Keyboard) ────────────────────────────
 
-@router.callback_query(WithdrawalFSM.choosing_method, F.data.startswith("wd_method:"))
-async def cb_wd_method(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    lang = await get_user_lang(callback.from_user.id)
-    method = callback.data.split(":")[1]  # type: ignore[union-attr]
+@router.message(WithdrawalFSM.choosing_method)
+async def fsm_wd_method(message: Message, state: FSMContext) -> None:
+    lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
+    text = (message.text or "").strip()
+    method = WD_METHOD_TEXT_TO_CODE.get(text)
+    if not method:
+        await message.answer(
+            tr(
+                lang,
+                "👇 Please select a withdrawal method from the bottom menu:",
+                "👇 অনুগ্রহ করে নিচের মেনু থেকে একটি উত্তোলনের মাধ্যম বেছে নিন:",
+            ),
+            parse_mode="HTML",
+            reply_markup=withdrawal_method_reply_keyboard(lang),
+        )
+        return
+
     await state.update_data(method=method)
 
     if method in ("bkash", "nagad"):
@@ -169,8 +202,8 @@ async def cb_wd_method(callback: CallbackQuery, state: FSMContext) -> None:
             "🔗 Send your <b>wallet address / Pay ID</b>:",
             "🔗 আপনার <b>ওয়ালেট ঠিকানা / Pay ID</b> লিখুন:",
         )
-    await callback.message.answer(  # type: ignore[union-attr]
-        prompt, parse_mode="HTML", reply_markup=cancel_keyboard(lang)
+    await message.answer(
+        prompt, parse_mode="HTML", reply_markup=withdrawal_cancel_reply_keyboard(lang)
     )
     await state.set_state(WithdrawalFSM.waiting_address)
 
@@ -183,7 +216,8 @@ async def fsm_address(message: Message, state: FSMContext) -> None:
     addr = message.text.strip() if message.text else ""
     if not addr:
         await message.answer(
-            tr(lang, "⚠️ Please enter a valid address or number:", "⚠️ অনুগ্রহ করে সঠিক ঠিকানা বা নম্বর দিন:")
+            tr(lang, "⚠️ Please enter a valid address or number:", "⚠️ অনুগ্রহ করে সঠিক ঠিকানা বা নম্বর দিন:"),
+            reply_markup=withdrawal_cancel_reply_keyboard(lang),
         )
         return
     await state.update_data(wallet_or_number=addr)
@@ -205,7 +239,7 @@ async def fsm_address(message: Message, state: FSMContext) -> None:
             f"💱 বর্তমান রেট: <b>{rate_str}/$</b>:",
         ),
         parse_mode="HTML",
-        reply_markup=cancel_keyboard(lang),
+        reply_markup=withdrawal_cancel_reply_keyboard(lang),
     )
     await state.set_state(WithdrawalFSM.waiting_amount)
 
@@ -221,7 +255,8 @@ async def fsm_amount(message: Message, state: FSMContext) -> None:
         assert amount > 0
     except (ValueError, AssertionError):
         await message.answer(
-            tr(lang, "⚠️ Enter a valid positive USD amount (e.g., 5.00):", "⚠️ সঠিক ধনাত্মক USD পরিমাণ লিখুন (যেমন: 5.00):")
+            tr(lang, "⚠️ Enter a valid positive USD amount (e.g., 5.00):", "⚠️ সঠিক ধনাত্মক USD পরিমাণ লিখুন (যেমন: 5.00):"),
+            reply_markup=withdrawal_cancel_reply_keyboard(lang),
         )
         return
 
@@ -238,6 +273,7 @@ async def fsm_amount(message: Message, state: FSMContext) -> None:
                 f"⚠️ সর্বনিম্ন উত্তোলন <b>{format_usd_bdt(min_wd, rate)}</b>। আবার চেষ্টা করুন:",
             ),
             parse_mode="HTML",
+            reply_markup=withdrawal_cancel_reply_keyboard(lang),
         )
         return
 
@@ -249,6 +285,7 @@ async def fsm_amount(message: Message, state: FSMContext) -> None:
                 f"⚠️ পরিমাণটি আপনার ব্যালেন্সের চেয়ে বেশি (<b>{format_usd_bdt(avail, rate)}</b>)। আবার চেষ্টা করুন:",
             ),
             parse_mode="HTML",
+            reply_markup=withdrawal_cancel_reply_keyboard(lang),
         )
         return
 
@@ -256,7 +293,7 @@ async def fsm_amount(message: Message, state: FSMContext) -> None:
     await _show_wd_confirmation(message, state, lang)
 
 
-# ── Confirmation ────────────────────────────────────────────────────────────
+# ── Confirmation (via bottom Reply Keyboard) ────────────────────────────────
 
 async def _show_wd_confirmation(message: Message, state: FSMContext, lang: str) -> None:
     data, settings_res = await asyncio.gather(
@@ -287,7 +324,7 @@ async def _show_wd_confirmation(message: Message, state: FSMContext, lang: str) 
         f"💱 <b>Rate:</b> <b>{rate_str}/$</b>\n"
         f"🇧🇩 <b>Equivalent (BDT):</b> <b>{bdt_str}</b>\n\n"
         f"<i>You are withdrawing ${amount:,.2f} — Rate: {rate_str}/$ — Equivalent: {bdt_str}</i>\n\n"
-        "Please confirm:",
+        "Please confirm or edit from the bottom menu:",
         "📤 <b>উত্তোলনের সারসংক্ষেপ</b>\n\n"
         f"📌 <b>মাধ্যম:</b> {method_label}\n"
         f"📍 <b>ঠিকানা/নম্বর:</b> <code>{data['wallet_or_number']}</code>\n"
@@ -295,24 +332,56 @@ async def _show_wd_confirmation(message: Message, state: FSMContext, lang: str) 
         f"💱 <b>রেট:</b> <b>{rate_str}/$</b>\n"
         f"🇧🇩 <b>সমপরিমাণ (BDT):</b> <b>{bdt_str}</b>\n\n"
         f"<i>আপনি ${amount:,.2f} উত্তোলন করছেন — রেট: {rate_str}/$ — সমপরিমাণ: {bdt_str}</i>\n\n"
-        "অনুগ্রহ করে নিশ্চিত করুন:",
+        "নিচের মেনু থেকে নিশ্চিত করুন বা পরিবর্তন করুন:",
     )
     await message.answer(
-        text, parse_mode="HTML", reply_markup=confirm_keyboard("wd_confirm", lang)
+        text, parse_mode="HTML", reply_markup=withdrawal_confirm_reply_keyboard(lang)
     )
     await state.set_state(WithdrawalFSM.confirming)
 
 
-@router.callback_query(WithdrawalFSM.confirming, F.data == "wd_confirm:yes")
-async def cb_confirm_wd(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    tg_id = callback.from_user.id
+@router.message(WithdrawalFSM.confirming)
+async def fsm_wd_confirm_or_edit(message: Message, state: FSMContext) -> None:
+    tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = await get_user_lang(tg_id)
+    text = (message.text or "").strip()
     data = await state.get_data()
 
-    await callback.message.edit_text(  # type: ignore[union-attr]
-        tr(lang, "⏳ Processing withdrawal...", "⏳ উত্তোলনের অনুরোধ প্রক্রিয়া করা হচ্ছে...")
-    )
+    if text in BTN_WD_EDIT:
+        min_wd = _parse_float(data.get("min_withdrawal"), 0.0)
+        avail = _parse_float(data.get("available_balance"), 0.0)
+        rate = _parse_float(data.get("usd_to_bdt_rate"), 125.0)
+        await message.answer(
+            tr(
+                lang,
+                "📤 <b>Withdrawal</b>\n\n"
+                f"💵 Available: <b>{format_usd_bdt(avail, rate)}</b>\n"
+                f"📌 Minimum withdrawal: <b>{format_usd_bdt(min_wd, rate)}</b>\n"
+                f"💱 Rate: <b>{format_rate(rate)}/$</b>\n\n"
+                "Choose a withdrawal method from the bottom menu:",
+                "📤 <b>টাকা উত্তোলন</b>\n\n"
+                f"💵 মূল ব্যালেন্স: <b>{format_usd_bdt(avail, rate)}</b>\n"
+                f"📌 সর্বনিম্ন উত্তোলন: <b>{format_usd_bdt(min_wd, rate)}</b>\n"
+                f"💱 রেট: <b>{format_rate(rate)}/$</b>\n\n"
+                "নিচের মেনু থেকে উত্তোলনের মাধ্যম বেছে নিন:",
+            ),
+            parse_mode="HTML",
+            reply_markup=withdrawal_method_reply_keyboard(lang),
+        )
+        await state.set_state(WithdrawalFSM.choosing_method)
+        return
+
+    if text not in BTN_WD_CONFIRM:
+        await message.answer(
+            tr(
+                lang,
+                "👇 Please tap <b>✅ Confirm</b>, <b>✏️ Edit</b>, or <b>❌ Cancel</b> from the bottom menu:",
+                "👇 অনুগ্রহ করে নিচের মেনু থেকে <b>✅ নিশ্চিত করুন</b>, <b>✏️ পরিবর্তন করুন</b>, অথবা <b>❌ বাতিল</b> ট্যাপ করুন:",
+            ),
+            parse_mode="HTML",
+            reply_markup=withdrawal_confirm_reply_keyboard(lang),
+        )
+        return
 
     try:
         await api.request_withdrawal(
@@ -322,21 +391,23 @@ async def cb_confirm_wd(callback: CallbackQuery, state: FSMContext) -> None:
             amount=data["amount"],
         )
     except APIError as exc:
-        await callback.message.edit_text(  # type: ignore[union-attr]
+        await state.clear()
+        await message.answer(
             tr(
                 lang,
                 f"❌ Withdrawal failed: {exc.detail or 'Unknown error'}",
                 f"❌ উত্তোলন ব্যর্থ হয়েছে: {exc.detail or 'অজানা ত্রুটি'}",
             ),
             parse_mode="HTML",
+            reply_markup=main_menu_keyboard(lang),
         )
-        await state.clear()
         return
     except Exception:
-        await callback.message.edit_text(  # type: ignore[union-attr]
-            tr(lang, "❌ Connection error. Try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
-        )
         await state.clear()
+        await message.answer(
+            tr(lang, "❌ Connection error. Try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
+            reply_markup=main_menu_keyboard(lang),
+        )
         return
 
     amount = _parse_float(data.get("amount"), 0.0)
@@ -344,7 +415,8 @@ async def cb_confirm_wd(callback: CallbackQuery, state: FSMContext) -> None:
     bdt_str = format_bdt(amount, rate)
     rate_str = format_rate(rate)
 
-    await callback.message.edit_text(  # type: ignore[union-attr]
+    await state.clear()
+    await message.answer(
         tr(
             lang,
             "✅ <b>Withdrawal request submitted!</b>\n\n"
@@ -355,38 +427,5 @@ async def cb_confirm_wd(callback: CallbackQuery, state: FSMContext) -> None:
             "আপনার অনুরোধটি প্রক্রিয়াধীন আছে। ⏳",
         ),
         parse_mode="HTML",
-    )
-    await callback.message.answer(  # type: ignore[union-attr]
-        tr(lang, "🏠 Returning to menu.", "🏠 মূল মেনুতে ফিরে যাওয়া হচ্ছে।"),
         reply_markup=main_menu_keyboard(lang),
     )
-    await state.clear()
-
-
-@router.callback_query(WithdrawalFSM.confirming, F.data == "wd_confirm:edit")
-async def cb_edit_wd(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    lang = await get_user_lang(callback.from_user.id)
-    data = await state.get_data()
-    min_wd = _parse_float(data.get("min_withdrawal"), 0.0)
-    avail = _parse_float(data.get("available_balance"), 0.0)
-    rate = _parse_float(data.get("usd_to_bdt_rate"), 125.0)
-
-    await callback.message.answer(  # type: ignore[union-attr]
-        tr(
-            lang,
-            "📤 <b>Withdrawal</b>\n\n"
-            f"💵 Available: <b>{format_usd_bdt(avail, rate)}</b>\n"
-            f"📌 Minimum withdrawal: <b>{format_usd_bdt(min_wd, rate)}</b>\n"
-            f"💱 Rate: <b>{format_rate(rate)}/$</b>\n\n"
-            "Choose a withdrawal method:",
-            "📤 <b>টাকা উত্তোলন</b>\n\n"
-            f"💵 মূল ব্যালেন্স: <b>{format_usd_bdt(avail, rate)}</b>\n"
-            f"📌 সর্বনিম্ন উত্তোলন: <b>{format_usd_bdt(min_wd, rate)}</b>\n"
-            f"💱 রেট: <b>{format_rate(rate)}/$</b>\n\n"
-            "উত্তোলনের মাধ্যম বেছে নিন:",
-        ),
-        parse_mode="HTML",
-        reply_markup=withdrawal_method_keyboard(lang),
-    )
-    await state.set_state(WithdrawalFSM.choosing_method)

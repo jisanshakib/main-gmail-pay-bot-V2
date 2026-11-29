@@ -23,7 +23,121 @@ def main_menu_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
-# ── Language selection keyboard ──────────────────────────────────────────────
+# ── Bottom Reply Keyboards for Settings, Balance, Profile, Channel, Help & Withdraw ─
+
+def back_to_menu_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Clean bottom Reply Keyboard with Back to Main Menu button."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন"))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def language_reply_keyboard(show_back: bool = False, lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard for language selection (English / বাংলা) and optional Back to Menu."""
+    rows = [
+        [KeyboardButton(text="🇬🇧 English"), KeyboardButton(text="🇧🇩 বাংলা")],
+    ]
+    if show_back:
+        rows.append([KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন"))])
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def balance_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard shown on Balance view (Withdraw, Profile, Back to Menu)."""
+    labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=labels["withdraw"]), KeyboardButton(text=labels["profile"])],
+            [KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন"))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def profile_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard shown on Profile view (Get Task, Balance, Back to Menu)."""
+    labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=labels["get_task"]), KeyboardButton(text=labels["balance"])],
+            [KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন"))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def help_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard shown on Help view (Get Task, Settings, Back to Menu)."""
+    labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=labels["get_task"]), KeyboardButton(text=labels["settings"])],
+            [KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন"))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def withdrawal_method_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard for selecting withdrawal method + Cancel / Back to Menu."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="💳 Binance Pay"), KeyboardButton(text="🪙 BSC USDT")],
+            [KeyboardButton(text="📱 bKash"), KeyboardButton(text="📱 Nagad")],
+            [
+                KeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল")),
+                KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন")),
+            ],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def withdrawal_cancel_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard during withdrawal address / amount entry."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল")),
+                KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন")),
+            ],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def withdrawal_confirm_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard for withdrawal summary confirmation."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text=tr(lang, "✅ Confirm", "✅ নিশ্চিত করুন")),
+                KeyboardButton(text=tr(lang, "✏️ Edit", "✏️ পরিবর্তন করুন")),
+            ],
+            [
+                KeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল")),
+                KeyboardButton(text=tr(lang, "🏠 Back to Menu", "🏠 মেনুতে ফিরুন")),
+            ],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+# ── Legacy inline language selection keyboard (backwards compatibility) ──────
 
 def language_selection_keyboard(show_back: bool = False, lang: str = "en") -> InlineKeyboardMarkup:
     rows = [

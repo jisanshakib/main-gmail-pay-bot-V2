@@ -20,7 +20,7 @@ from bot.i18n import (
     parse_bdt_rate,
     tr,
 )
-from bot.keyboards import back_to_menu_keyboard
+from bot.keyboards import balance_reply_keyboard, profile_reply_keyboard
 
 logger = logging.getLogger(__name__)
 router = Router(name="balance")
@@ -135,7 +135,7 @@ async def btn_balance(message: Message) -> None:
         f"💱 <b>বর্তমান রেট:</b> $1 = {rate_str}\n\n"
         "<i>অ্যাডমিন অনুমোদনের পর পেন্ডিং ব্যালেন্স মূল ব্যালেন্সে যোগ হবে।</i>",
     )
-    await message.answer(text, parse_mode="HTML", reply_markup=back_to_menu_keyboard(lang))
+    await message.answer(text, parse_mode="HTML", reply_markup=balance_reply_keyboard(lang))
 
 
 @router.message(F.text.in_(BTN_PROFILE))
@@ -243,4 +243,4 @@ async def btn_profile(message: Message) -> None:
         f"📅 <b>অ্যাকাউন্টের বয়স:</b> {age_str}"
         f"{history_block}",
     )
-    await message.answer(text, parse_mode="HTML", reply_markup=back_to_menu_keyboard(lang))
+    await message.answer(text, parse_mode="HTML", reply_markup=profile_reply_keyboard(lang))

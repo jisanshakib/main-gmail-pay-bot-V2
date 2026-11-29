@@ -173,6 +173,25 @@ BTN_TASK_CANCEL = {
     "বাতিল",
 }
 
+# Bottom Reply Keyboard labels for non-task sections (Balance, Profile, Settings, Withdraw, Channel, Help)
+BTN_BACK_TO_MENU = {
+    "🏠 Back to Menu",
+    "🏠 মেনুতে ফিরুন",
+    "Back to Menu",
+    "মেনুতে ফিরুন",
+}
+BTN_LANG_EN = {"🇬🇧 English", "English"}
+BTN_LANG_BN = {"🇧🇩 বাংলা", "বাংলা"}
+
+WD_METHOD_TEXT_TO_CODE = {
+    "💳 Binance Pay": "binance_pay",
+    "🪙 BSC USDT": "bsc_usdt",
+    "📱 bKash": "bkash",
+    "📱 Nagad": "nagad",
+}
+BTN_WD_CONFIRM = {"✅ Confirm", "✅ নিশ্চিত করুন"}
+BTN_WD_EDIT = {"✏️ Edit", "✏️ পরিবর্তন করুন"}
+
 
 def tr(lang: str, en_text: str, bn_text: str) -> str:
     """Return Bangla text when lang == 'bn', otherwise English."""
