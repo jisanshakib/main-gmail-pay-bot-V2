@@ -12,11 +12,13 @@ from pydantic import BaseModel
 class UserRegister(BaseModel):
     telegram_id: int
     username: Optional[str] = None
+    full_name: Optional[str] = None
 
 
 class UserResponse(BaseModel):
     telegram_id: int
     username: Optional[str] = None
+    full_name: Optional[str] = None
     language: Optional[str] = None
     main_balance: float = 0.0
     pending_balance: float = 0.0

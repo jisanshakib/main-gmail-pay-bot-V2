@@ -107,11 +107,12 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     tg_id = message.from_user.id  # type: ignore[union-attr]
     username = message.from_user.username  # type: ignore[union-attr]
+    full_name = getattr(message.from_user, "full_name", "") or ""  # type: ignore[union-attr]
 
     # Register / update user and check if they already chose a language
     user_lang = None
     try:
-        user_data = await api.register_user(tg_id, username or "")
+        user_data = await api.register_user(tg_id, username or "", full_name=full_name)
         user_lang = normalize_lang(user_data.get("language") if isinstance(user_data, dict) else None)
     except APIError as exc:
         logger.error("register_user failed: %s", exc)

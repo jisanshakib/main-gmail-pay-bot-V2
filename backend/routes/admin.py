@@ -460,8 +460,9 @@ def reject_withdrawal(
 @router.get("/users", response_model=list[UserResponse])
 def list_users(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)):
     """List all users with stats."""
+    ensure_gmail_schema(db)
     rows = db.execute(
-        "SELECT telegram_id, username, main_balance, pending_balance, "
+        "SELECT telegram_id, username, full_name, main_balance, pending_balance, "
         "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
         "FROM users ORDER BY COALESCE(created_at, '') DESC"
     ).fetchall() or []
@@ -469,13 +470,14 @@ def list_users(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)
         UserResponse(
             telegram_id=_safe_int(r[0]),
             username=_safe_opt_str(r[1]),
-            main_balance=_safe_float(r[2]),
-            pending_balance=_safe_float(r[3]),
-            total_completed_gmails=_safe_int(r[4]),
-            total_strikes=_safe_int(r[5]),
-            is_banned=bool(r[6]),
-            block_until=_safe_opt_str(r[7]),
-            created_at=_safe_opt_str(r[8]),
+            full_name=_safe_opt_str(r[2]),
+            main_balance=_safe_float(r[3]),
+            pending_balance=_safe_float(r[4]),
+            total_completed_gmails=_safe_int(r[5]),
+            total_strikes=_safe_int(r[6]),
+            is_banned=bool(r[7]),
+            block_until=_safe_opt_str(r[8]),
+            created_at=_safe_opt_str(r[9]),
         )
         for r in rows
     ]
@@ -699,6 +701,11 @@ def update_admin_settings(
         val = "" if setting.key_value is None else str(setting.key_value).strip()
         if not key:
             continue
+        if key == "bot_stopped":
+            raise HTTPException(
+                status_code=403,
+                detail="Use the password-protected Stop/Start Bot control to change bot power state.",
+            )
         if key == "strike_limit":
             try:
                 num_i = int(float(val))

@@ -98,12 +98,18 @@ class APIClient:
 
     # -- public API methods ---------------------------------------------------
 
-    async def register_user(self, telegram_id: int, username: str | None) -> dict:
-        """Register or update a user on /start."""
+    async def register_user(self, telegram_id: int, username: str | None, full_name: str | None = None) -> dict:
+        """Register or update a user on /start (including Telegram display name)."""
+        payload: dict[str, Any] = {
+            "telegram_id": telegram_id,
+            "username": username or "",
+        }
+        if full_name:
+            payload["full_name"] = full_name.strip()
         return await self._request(
             "POST",
             "/api/bot/register-user",
-            json={"telegram_id": telegram_id, "username": username or ""},
+            json=payload,
         )
 
     async def get_settings(self, force_refresh: bool = False, max_age: Optional[float] = None) -> dict:

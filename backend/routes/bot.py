@@ -190,18 +190,21 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
     """Register a new user or update username on /start without overwriting language."""
     ensure_gmail_schema(db)
     now = datetime.now(timezone.utc).isoformat()
+    full_name = (user.full_name or "").strip() or None
     db.execute(
         """
-        INSERT INTO users (telegram_id, username, created_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(telegram_id) DO UPDATE SET username = excluded.username
+        INSERT INTO users (telegram_id, username, full_name, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(telegram_id) DO UPDATE SET
+            username = excluded.username,
+            full_name = COALESCE(NULLIF(excluded.full_name, ''), users.full_name)
         """,
-        [user.telegram_id, user.username, now],
+        [user.telegram_id, user.username, full_name, now],
     )
     db.commit()
     invalidate_user_cache(user.telegram_id)
     row = db.execute(
-        "SELECT telegram_id, username, language, main_balance, pending_balance, "
+        "SELECT telegram_id, username, full_name, language, main_balance, pending_balance, "
         "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
         "FROM users WHERE telegram_id = ?",
         [user.telegram_id],
@@ -209,14 +212,15 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
     return UserResponse(
         telegram_id=int(row[0]),
         username=row[1],
-        language=row[2],
-        main_balance=_safe_float(row[3]),
-        pending_balance=_safe_float(row[4]),
-        total_completed_gmails=int(row[5] or 0),
-        total_strikes=int(row[6] or 0),
-        is_banned=bool(row[7]),
-        block_until=row[8],
-        created_at=row[9],
+        full_name=row[2],
+        language=row[3],
+        main_balance=_safe_float(row[4]),
+        pending_balance=_safe_float(row[5]),
+        total_completed_gmails=int(row[6] or 0),
+        total_strikes=int(row[7] or 0),
+        is_banned=bool(row[8]),
+        block_until=row[9],
+        created_at=row[10],
     )
 
 
@@ -529,7 +533,7 @@ def get_user_info(telegram_id: int, db=Depends(get_core_db)):
 
     ensure_gmail_schema(db)
     row = db.execute(
-        "SELECT telegram_id, username, language, main_balance, pending_balance, "
+        "SELECT telegram_id, username, full_name, language, main_balance, pending_balance, "
         "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
         "FROM users WHERE telegram_id = ?",
         [telegram_id],
@@ -539,14 +543,15 @@ def get_user_info(telegram_id: int, db=Depends(get_core_db)):
     payload = {
         "telegram_id": int(row[0]),
         "username": row[1],
-        "language": row[2],
-        "main_balance": _safe_float(row[3], 0.0),
-        "pending_balance": _safe_float(row[4], 0.0),
-        "total_completed_gmails": int(row[5] or 0),
-        "total_strikes": int(row[6] or 0),
-        "is_banned": bool(row[7]),
-        "block_until": row[8],
-        "created_at": row[9],
+        "full_name": row[2],
+        "language": row[3],
+        "main_balance": _safe_float(row[4], 0.0),
+        "pending_balance": _safe_float(row[5], 0.0),
+        "total_completed_gmails": int(row[6] or 0),
+        "total_strikes": int(row[7] or 0),
+        "is_banned": bool(row[8]),
+        "block_until": row[9],
+        "created_at": row[10],
     }
     set_cached_user_profile(telegram_id, payload)
     return UserResponse(**payload)

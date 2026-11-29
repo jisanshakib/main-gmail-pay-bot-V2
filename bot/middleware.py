@@ -202,10 +202,12 @@ class AutoRegisterMiddleware(BaseMiddleware):
         tg_id = _get_tg_id(event)
         if tg_id is not None and tg_id not in _registered:
             username: str | None = None
+            full_name: str = ""
             if isinstance(event, (Message, CallbackQuery)) and event.from_user:
                 username = event.from_user.username
+                full_name = getattr(event.from_user, "full_name", "") or ""
             try:
-                await api.register_user(tg_id, username or "")
+                await api.register_user(tg_id, username or "", full_name=full_name)
                 _registered.add(tg_id)
             except Exception as exc:
                 logger.warning("Auto-register failed for %s: %s", tg_id, exc)
