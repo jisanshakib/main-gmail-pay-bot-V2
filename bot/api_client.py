@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any, Optional
 
 import aiohttp
@@ -30,6 +31,13 @@ class APIClient:
         self._timeout = aiohttp.ClientTimeout(total=settings.API_TIMEOUT)
         self._retries = settings.API_RETRIES
         self._session: Optional[aiohttp.ClientSession] = None
+        # Short-TTL cache for slow-changing bot_settings (rates, strike_limit, channel/help, min_withdrawal)
+        self._settings_cache: Optional[tuple[dict, float]] = None
+        self._settings_lock: Optional[asyncio.Lock] = None
+
+    def invalidate_settings_cache(self) -> None:
+        """Immediately drop cached bot_settings (called on admin settings updates)."""
+        self._settings_cache = None
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -86,9 +94,29 @@ class APIClient:
             json={"telegram_id": telegram_id, "username": username or ""},
         )
 
-    async def get_settings(self) -> dict:
-        """Fetch all bot_settings for the landing page and limits."""
-        return await self._request("GET", "/api/bot/settings")
+    async def get_settings(self, force_refresh: bool = False) -> dict:
+        """Fetch bot_settings with short-TTL caching (default 45s) & lock deduplication.
+        Never caches live balances, live strikes, or recent submissions."""
+        now = time.monotonic()
+        cached = self._settings_cache
+        if not force_refresh and cached is not None and now < cached[1]:
+            return dict(cached[0])
+
+        if self._settings_lock is None:
+            self._settings_lock = asyncio.Lock()
+
+        async with self._settings_lock:
+            now = time.monotonic()
+            cached = self._settings_cache
+            if not force_refresh and cached is not None and now < cached[1]:
+                return dict(cached[0])
+
+            data = await self._request("GET", "/api/bot/settings")
+            if isinstance(data, dict):
+                ttl = max(1, int(getattr(settings, "SETTINGS_CACHE_TTL", 45)))
+                self._settings_cache = (dict(data), time.monotonic() + ttl)
+                return dict(data)
+            return {}
 
     async def get_user_info(self, telegram_id: int) -> dict:
         """Get user profile + stats."""

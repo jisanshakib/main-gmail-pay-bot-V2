@@ -6,14 +6,20 @@ so changing one user's language NEVER affects any other user.
 
 from __future__ import annotations
 
+import time
 from typing import Dict, Optional
 
 from bot.api_client import api
+from bot.config import settings
 
 DEFAULT_USD_TO_BDT_RATE = 125.0
 
-# Strictly per-user in-memory cache: telegram_id -> "en" | "bn"
-_user_lang_cache: Dict[int, str] = {}
+# Strictly per-user short-TTL in-memory cache: telegram_id -> ("en" | "bn", expires_at)
+_user_lang_cache: Dict[int, tuple[str, float]] = {}
+
+
+def _lang_ttl() -> float:
+    return float(max(1, int(getattr(settings, "LANG_CACHE_TTL", 60))))
 
 
 def normalize_lang(lang: Optional[str]) -> Optional[str]:
@@ -26,24 +32,36 @@ def normalize_lang(lang: Optional[str]) -> Optional[str]:
 def cache_user_lang(telegram_id: int, lang: Optional[str]) -> Optional[str]:
     norm = normalize_lang(lang)
     if norm:
-        _user_lang_cache[telegram_id] = norm
+        _user_lang_cache[telegram_id] = (norm, time.monotonic() + _lang_ttl())
     return norm
 
 
+def invalidate_user_lang(telegram_id: int) -> None:
+    """Immediately drop cached language preference for *telegram_id*."""
+    _user_lang_cache.pop(int(telegram_id), None)
+
+
 def get_cached_lang(telegram_id: int) -> Optional[str]:
-    return _user_lang_cache.get(telegram_id)
+    entry = _user_lang_cache.get(telegram_id)
+    if entry is None:
+        return None
+    lang, expires_at = entry
+    if time.monotonic() >= expires_at:
+        _user_lang_cache.pop(telegram_id, None)
+        return None
+    return lang
 
 
 async def get_user_lang_raw(telegram_id: int) -> Optional[str]:
     """Return user's chosen language ('en' or 'bn'), or None if they have not chosen yet."""
-    cached = _user_lang_cache.get(telegram_id)
+    cached = get_cached_lang(telegram_id)
     if cached:
         return cached
     try:
         res = await api.get_user_language(telegram_id)
         norm = normalize_lang(res.get("language") if isinstance(res, dict) else None)
         if norm:
-            _user_lang_cache[telegram_id] = norm
+            cache_user_lang(telegram_id, norm)
         return norm
     except Exception:
         return None
@@ -55,10 +73,11 @@ async def get_user_lang(telegram_id: int) -> str:
 
 
 async def set_user_lang(telegram_id: int, lang: str) -> str:
-    """Persist language strictly for *telegram_id* in backend DB and update local cache."""
+    """Persist language strictly for *telegram_id* in backend DB and refresh short-TTL cache immediately."""
     norm = normalize_lang(lang) or "en"
     await api.set_user_language(telegram_id, norm)
-    _user_lang_cache[telegram_id] = norm
+    invalidate_user_lang(telegram_id)
+    cache_user_lang(telegram_id, norm)
     return norm
 
 

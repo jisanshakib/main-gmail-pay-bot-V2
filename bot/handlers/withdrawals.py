@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from aiogram import Router, F
@@ -57,20 +58,24 @@ def _parse_float(val, default: float = 0.0) -> float:
 @router.message(F.text.in_(BTN_WITHDRAW))
 async def btn_withdraw(message: Message, state: FSMContext) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang = await get_user_lang(tg_id)
 
-    try:
-        bal = await api.get_balance(tg_id)
-    except Exception:
+    # Parallelize independent reads (short-TTL lang/settings + always-live balance)
+    lang_res, bal_res, settings_res = await asyncio.gather(
+        get_user_lang(tg_id),
+        api.get_balance(tg_id),
+        api.get_settings(),
+        return_exceptions=True,
+    )
+    lang = lang_res if isinstance(lang_res, str) else "en"
+
+    if isinstance(bal_res, BaseException) or not isinstance(bal_res, dict):
         await message.answer(
             tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।")
         )
         return
 
-    try:
-        bot_settings = await api.get_settings()
-    except Exception:
-        bot_settings = {}
+    bal = bal_res
+    bot_settings = settings_res if isinstance(settings_res, dict) else {}
 
     main_balance = _parse_float(bal.get("main_balance"), 0.0)
     min_withdrawal = _parse_float(bot_settings.get("min_withdrawal"), 0.0)
@@ -254,16 +259,20 @@ async def fsm_amount(message: Message, state: FSMContext) -> None:
 # ── Confirmation ────────────────────────────────────────────────────────────
 
 async def _show_wd_confirmation(message: Message, state: FSMContext, lang: str) -> None:
-    data = await state.get_data()
+    data, settings_res = await asyncio.gather(
+        state.get_data(),
+        api.get_settings(),
+        return_exceptions=True,
+    )
+    if not isinstance(data, dict):
+        data = await state.get_data()
     method_label = _METHOD_LABELS.get(data["method"], data["method"])
     amount = _parse_float(data.get("amount"), 0.0)
 
-    # Refresh latest rate from settings if available
-    try:
-        latest_settings = await api.get_settings()
-        rate = parse_bdt_rate(latest_settings, default=_parse_float(data.get("usd_to_bdt_rate"), 125.0))
+    if isinstance(settings_res, dict):
+        rate = parse_bdt_rate(settings_res, default=_parse_float(data.get("usd_to_bdt_rate"), 125.0))
         await state.update_data(usd_to_bdt_rate=rate)
-    except Exception:
+    else:
         rate = _parse_float(data.get("usd_to_bdt_rate"), 125.0)
 
     rate_str = format_rate(rate)

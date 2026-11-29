@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from datetime import datetime
@@ -91,29 +92,31 @@ def _format_last_7_days_section(submissions: list[dict], lang: str, max_chars: i
 @router.message(F.text.in_(BTN_BALANCE))
 async def btn_balance(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang = await get_user_lang(tg_id)
 
-    try:
-        data = await api.get_balance(tg_id)
-    except APIError as exc:
+    # Parallelize independent reads (short-TTL lang & settings + always-live balance)
+    lang_res, bal_res, settings_res = await asyncio.gather(
+        get_user_lang(tg_id),
+        api.get_balance(tg_id),
+        api.get_settings(),
+        return_exceptions=True,
+    )
+    lang = lang_res if isinstance(lang_res, str) else "en"
+
+    if isinstance(bal_res, APIError):
         await message.answer(
-            f"⚠️ {exc.detail or tr(lang, 'Could not fetch balance.', 'ব্যালেন্স লোড করা যায়নি।')}"
+            f"⚠️ {bal_res.detail or tr(lang, 'Could not fetch balance.', 'ব্যালেন্স লোড করা যায়নি।')}"
         )
         return
-    except Exception:
+    if isinstance(bal_res, BaseException) or not isinstance(bal_res, dict):
         await message.answer(
             tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।")
         )
         return
 
-    try:
-        bot_settings = await api.get_settings()
-    except Exception:
-        bot_settings = {}
-
+    bot_settings = settings_res if isinstance(settings_res, dict) else {}
     rate = parse_bdt_rate(bot_settings)
-    main_val = float(data.get("main_balance") or 0.0)
-    pending_val = float(data.get("pending_balance") or 0.0)
+    main_val = float(bal_res.get("main_balance") or 0.0)
+    pending_val = float(bal_res.get("pending_balance") or 0.0)
 
     main_str = format_usd_bdt(main_val, rate)
     pending_str = format_usd_bdt(pending_val, rate)
@@ -138,42 +141,51 @@ async def btn_balance(message: Message) -> None:
 @router.message(F.text.in_(BTN_PROFILE))
 async def btn_profile(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang = await get_user_lang(tg_id)
 
-    try:
-        data = await api.get_user_info(tg_id)
-    except APIError as exc:
+    # Parallelize all 4 independent async reads (short-TTL lang/settings + always-live profile & 7-day history)
+    lang_res, info_res, settings_res, subs_res = await asyncio.gather(
+        get_user_lang(tg_id),
+        api.get_user_info(tg_id),
+        api.get_settings(),
+        api.get_user_submissions(tg_id, days=7),
+        return_exceptions=True,
+    )
+    lang = lang_res if isinstance(lang_res, str) else "en"
+
+    if isinstance(info_res, APIError):
         await message.answer(
-            f"⚠️ {exc.detail or tr(lang, 'Could not fetch profile.', 'প্রোফাইল লোড করা যায়নি।')}"
+            f"⚠️ {info_res.detail or tr(lang, 'Could not fetch profile.', 'প্রোফাইল লোড করা যায়নি।')}"
         )
         return
-    except Exception:
+    if isinstance(info_res, BaseException) or not isinstance(info_res, dict):
         await message.answer(
             tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।")
         )
         return
 
+    data = info_res
     username = html.escape(str(data.get("username") or "N/A"))
     total_completed = data.get("total_completed_gmails", 0)
     total_strikes = int(data.get("total_strikes") or 0)
     is_banned = bool(data.get("is_banned", False))
 
     strike_limit = 5
-    try:
-        bot_settings = await api.get_settings()
-        raw_limit = bot_settings.get("strike_limit") if isinstance(bot_settings, dict) else None
+    if isinstance(settings_res, dict):
+        raw_limit = settings_res.get("strike_limit")
         if raw_limit not in (None, ""):
-            parsed_limit = int(float(raw_limit))
-            if parsed_limit >= 1:
-                strike_limit = parsed_limit
-    except Exception:
-        pass
+            try:
+                parsed_limit = int(float(raw_limit))
+                if parsed_limit >= 1:
+                    strike_limit = parsed_limit
+            except (ValueError, TypeError):
+                pass
 
-    recent_subs: list[dict] = []
-    try:
-        recent_subs = await api.get_user_submissions(tg_id, days=7)
-    except Exception as exc:
-        logger.warning("Could not fetch 7-day submissions for %s: %s", tg_id, exc)
+    if isinstance(subs_res, list):
+        recent_subs = subs_res
+    else:
+        if isinstance(subs_res, BaseException):
+            logger.warning("Could not fetch 7-day submissions for %s: %s", tg_id, subs_res)
+        recent_subs = []
 
     created_raw = data.get("created_at")
     if created_raw:

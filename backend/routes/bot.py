@@ -11,6 +11,14 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from ..cache import (
+    _MISSING,
+    get_cached_settings,
+    get_cached_user_lang,
+    invalidate_user_lang_cache,
+    set_cached_settings,
+    set_cached_user_lang,
+)
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
 from ..models import (
     AssignTaskResponse,
@@ -136,15 +144,21 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
 
 @router.get("/user-language/{telegram_id}")
 def get_user_language(telegram_id: int, db=Depends(get_core_db)):
-    """Fetch a specific user's preferred language ('en', 'bn', or None if not set yet)."""
+    """Fetch a specific user's preferred language ('en', 'bn', or None) with short-TTL caching."""
+    cached = get_cached_user_lang(telegram_id)
+    if cached is not _MISSING:
+        return {"telegram_id": telegram_id, "language": cached}
+
     ensure_gmail_schema(db)
     row = db.execute("SELECT language FROM users WHERE telegram_id = ?", [telegram_id]).fetchone()
-    return {"telegram_id": telegram_id, "language": row[0] if row else None}
+    lang = row[0] if row else None
+    set_cached_user_lang(telegram_id, lang)
+    return {"telegram_id": telegram_id, "language": lang}
 
 
 @router.post("/user-language/{telegram_id}", response_model=UserResponse)
 def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get_core_db)):
-    """Persist language ('en' or 'bn') strictly for this single user."""
+    """Persist language ('en' or 'bn') strictly for this single user and refresh TTL cache immediately."""
     ensure_gmail_schema(db)
     lang = (body.language or "").strip().lower()
     if lang not in ("en", "bn"):
@@ -160,6 +174,8 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
         [telegram_id, lang, now],
     )
     db.commit()
+    invalidate_user_lang_cache(telegram_id)
+    set_cached_user_lang(telegram_id, lang)
 
     row = db.execute(
         "SELECT telegram_id, username, language, main_balance, pending_balance, "
@@ -183,9 +199,14 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
 
 @router.get("/settings")
 def get_settings(db=Depends(get_core_db)):
-    """Fetch all bot_settings for the landing page and bot flows."""
+    """Fetch all bot_settings with short-TTL caching (invalidated immediately on admin settings update)."""
+    cached = get_cached_settings()
+    if cached is not None:
+        return cached
     rows = db.execute("SELECT key_name, key_value FROM bot_settings").fetchall() or []
-    return {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+    result = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
+    set_cached_settings(result)
+    return result
 
 
 @router.get("/assign-task/{telegram_id}", response_model=AssignTaskResponse)

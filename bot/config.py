@@ -66,9 +66,15 @@ class Settings:
         default_factory=lambda: int(os.getenv("FSM_TIMEOUT_SECONDS", "600"))
     )
 
-    # Ban-check cache TTL (seconds)
+    # Short-TTL cache durations (seconds) for slow-changing config & user preferences
     BAN_CACHE_TTL: int = field(
         default_factory=lambda: int(os.getenv("BAN_CACHE_TTL", "30"))
+    )
+    SETTINGS_CACHE_TTL: int = field(
+        default_factory=lambda: int(os.getenv("SETTINGS_CACHE_TTL", "45"))
+    )
+    LANG_CACHE_TTL: int = field(
+        default_factory=lambda: int(os.getenv("LANG_CACHE_TTL", "60"))
     )
 
     @property

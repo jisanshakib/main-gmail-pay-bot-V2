@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from aiogram import Router, F
@@ -195,17 +196,22 @@ async def btn_settings(message: Message) -> None:
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang = await get_user_lang(tg_id)
+    lang_res, settings_res = await asyncio.gather(
+        get_user_lang(tg_id),
+        api.get_settings(),
+        return_exceptions=True,
+    )
+    lang = lang_res if isinstance(lang_res, str) else "en"
     strike_limit = 5
-    try:
-        s = await api.get_settings()
-        raw_limit = s.get("strike_limit") if isinstance(s, dict) else None
+    if isinstance(settings_res, dict):
+        raw_limit = settings_res.get("strike_limit")
         if raw_limit not in (None, ""):
-            parsed = int(float(raw_limit))
-            if parsed >= 1:
-                strike_limit = parsed
-    except Exception:
-        pass
+            try:
+                parsed = int(float(raw_limit))
+                if parsed >= 1:
+                    strike_limit = parsed
+            except (ValueError, TypeError):
+                pass
 
     text = tr(
         lang,
@@ -249,12 +255,14 @@ async def btn_help(message: Message) -> None:
 @router.message(F.text.in_(BTN_CHANNEL))
 async def btn_channel(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang = await get_user_lang(tg_id)
-    try:
-        s = await api.get_settings()
-        link = s.get("news_channel") or s.get("channel_link", "")
-    except Exception:
-        link = ""
+    lang_res, settings_res = await asyncio.gather(
+        get_user_lang(tg_id),
+        api.get_settings(),
+        return_exceptions=True,
+    )
+    lang = lang_res if isinstance(lang_res, str) else "en"
+    s = settings_res if isinstance(settings_res, dict) else {}
+    link = s.get("news_channel") or s.get("channel_link", "")
 
     if link:
         await message.answer(

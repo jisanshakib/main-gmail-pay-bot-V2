@@ -6,6 +6,7 @@ Unified permissions: both 'owner' and 'admin' roles have equal operational acces
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from ..auth import get_current_admin, hash_password, verify_password
+from ..cache import invalidate_settings_cache
 from ..database import get_core_db
 from ..models import (
     AdminCreate,
@@ -52,6 +53,7 @@ def update_settings(update: BotSettingsBulkUpdate, admin: dict = Depends(get_cur
             [key, val],
         )
     db.commit()
+    invalidate_settings_cache()
     return MessageResponse(message=f"Updated {len(update.settings)} setting(s)")
 
 

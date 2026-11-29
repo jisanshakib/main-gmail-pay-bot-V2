@@ -12,6 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Qu
 from fastapi.responses import StreamingResponse
 
 from ..auth import create_access_token, get_current_admin, verify_password
+from ..cache import get_cached_settings, invalidate_settings_cache
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
 from ..models import (
     AdminLogin,
@@ -46,7 +47,15 @@ DEFAULT_STRIKE_LIMIT = 5
 
 
 def _get_strike_limit(conn) -> int:
-    """Read configurable consecutive-strike auto-ban limit from bot_settings (default 5)."""
+    """Read configurable consecutive-strike auto-ban limit from short-TTL settings cache or DB (default 5)."""
+    try:
+        cached = get_cached_settings()
+        if cached and cached.get("strike_limit") not in (None, ""):
+            val = int(float(str(cached["strike_limit"]).strip()))
+            if val >= 1:
+                return val
+    except Exception:
+        pass
     try:
         row = conn.execute("SELECT key_value FROM bot_settings WHERE key_name = 'strike_limit'").fetchone()
         if row and row[0] is not None and str(row[0]).strip() != "":
@@ -699,6 +708,7 @@ def update_admin_settings(
             [key, val],
         )
     db.commit()
+    invalidate_settings_cache()
     return MessageResponse(message=f"Updated {len(update.settings)} setting(s)")
 
 

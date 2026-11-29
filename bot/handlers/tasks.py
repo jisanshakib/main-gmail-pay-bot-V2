@@ -12,9 +12,10 @@ Localized Task assignment (persistent recovery Gmail + generated credentials) an
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
-from typing import Optional
+from typing import Awaitable, Optional
 
 from aiogram import Bot, Router, F
 from aiogram.exceptions import TelegramBadRequest
@@ -43,6 +44,32 @@ logger = logging.getLogger(__name__)
 router = Router(name="tasks")
 
 _BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+_BG_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_bg(coro: Awaitable[object]) -> asyncio.Task:
+    """Offload non-blocking secondary side effects via asyncio.create_task with safe cleanup."""
+    task = asyncio.create_task(coro)  # type: ignore[arg-type]
+    _BG_TASKS.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        _BG_TASKS.discard(t)
+        try:
+            exc = t.exception()
+            if exc is not None:
+                logger.debug("Background task ignored error: %s", exc)
+        except asyncio.CancelledError:
+            pass
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def _delete_message_safe(bot: Bot, chat_id: int, msg_id: int) -> None:
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+    except Exception as exc:
+        logger.debug("Could not delete message (chat=%s, msg=%s): %s", chat_id, msg_id, exc)
 
 
 class SubmissionFSM(StatesGroup):
@@ -220,27 +247,46 @@ async def _cancel(event: Message | CallbackQuery, state: FSMContext) -> None:
 
 @router.message(StateFilter("*"), F.text.in_(BTN_GET_TASK))
 async def btn_get_task(message: Message, state: FSMContext) -> None:
-    # Clean up any prior unfinished task panel before starting a fresh one
-    if message.bot is not None:
-        await _delete_task_panel(message.bot, state)
+    tg_id = message.from_user.id  # type: ignore[union-attr]
+
+    # Offload cleanup of any abandoned prior task panel without blocking the new task
+    prev_data = await state.get_data()
+    prev_chat = prev_data.get("task_chat_id")
+    prev_msg = prev_data.get("task_message_id")
+    if message.bot is not None and prev_chat and prev_msg:
+        _spawn_bg(_delete_message_safe(message.bot, prev_chat, prev_msg))
     await state.clear()
 
-    tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang = await get_user_lang(tg_id)
-
-    wait_msg = await message.answer(
-        tr(lang, "⏳ Generating your Gmail task...", "⏳ আপনার জন্য নতুন জিমেইল কাজ তৈরি করা হচ্ছে...")
+    # Fetch short-TTL lang & settings concurrently
+    lang_res, settings_res = await asyncio.gather(
+        get_user_lang(tg_id),
+        _fetch_task_settings(),
+        return_exceptions=True,
     )
+    lang = lang_res if isinstance(lang_res, str) else "en"
+    bot_settings = settings_res if isinstance(settings_res, dict) else {}
+    strike_limit = _safe_strike_limit(bot_settings, 5)
+
+    # Send the single task placeholder AND request task assignment concurrently
+    wait_res, task_res = await asyncio.gather(
+        message.answer(
+            tr(lang, "⏳ Generating your Gmail task...", "⏳ আপনার জন্য নতুন জিমেইল কাজ তৈরি করা হচ্ছে...")
+        ),
+        api.assign_task(tg_id),
+        return_exceptions=True,
+    )
+    if isinstance(wait_res, BaseException):
+        logger.error("Failed to send initial task message for %s: %s", tg_id, wait_res)
+        return
+    wait_msg = wait_res
     await state.update_data(task_chat_id=wait_msg.chat.id, task_message_id=wait_msg.message_id)
 
-    try:
-        result = await api.assign_task(tg_id)
-    except APIError as exc:
-        error_text = exc.detail or tr(lang, "Unable to assign a task right now.", "এই মুহূর্তে কাজ দেওয়া যাচ্ছে না।")
+    if isinstance(task_res, APIError):
+        error_text = task_res.detail or tr(lang, "Unable to assign a task right now.", "এই মুহূর্তে কাজ দেওয়া যাচ্ছে না।")
         await _edit_task_panel(message.bot, state, f"⚠️ {_esc(error_text)}", fallback_chat_id=wait_msg.chat.id)  # type: ignore[arg-type]
         await state.clear()
         return
-    except Exception:
+    if isinstance(task_res, BaseException) or not isinstance(task_res, dict):
         await _edit_task_panel(
             message.bot,  # type: ignore[arg-type]
             state,
@@ -250,8 +296,7 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
         await state.clear()
         return
 
-    bot_settings = await _fetch_task_settings()
-    strike_limit = _safe_strike_limit(bot_settings, 5)
+    result = task_res
 
     first_name = result.get("first_name") or ""
     last_name = result.get("last_name") or ""
@@ -308,20 +353,28 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(SubmissionFSM.choosing_type, F.data.startswith("submit_type:"))
 async def cb_submission_type(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
-    lang = await get_user_lang(callback.from_user.id)
+    _spawn_bg(callback.answer())
     sub_type = callback.data.split(":")[1]  # type: ignore[union-attr]
 
-    data = await state.get_data()
+    # Gather independent reads concurrently
+    lang, bot_settings, data = await asyncio.gather(
+        get_user_lang(callback.from_user.id),
+        _fetch_task_settings(),
+        state.get_data(),
+    )
     await state.update_data(
         submission_type=sub_type,
         email=data.get("assigned_email") or data.get("email") or "",
         password=data.get("assigned_password") or data.get("password") or "",
     )
 
-    bot_settings = await _fetch_task_settings()
     strike_limit = _safe_strike_limit(bot_settings, 5)
-    updated_data = await state.get_data()
+    updated_data = {
+        **data,
+        "submission_type": sub_type,
+        "email": data.get("assigned_email") or data.get("email") or "",
+        "password": data.get("assigned_password") or data.get("password") or "",
+    }
     card_text = _format_clean_task_card(updated_data, lang, strike_limit=strike_limit)
 
     if sub_type == "2fa":
@@ -348,7 +401,7 @@ async def cb_submission_type(callback: CallbackQuery, state: FSMContext) -> None
 
 @router.callback_query(SubmissionFSM.reviewing_task, F.data == "sub_ready:confirm")
 async def cb_ready_confirm(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
+    _spawn_bg(callback.answer())
     lang = await get_user_lang(callback.from_user.id)
     await _show_confirmation(callback.bot, state, lang, callback_message=callback.message)  # type: ignore[arg-type]
 
@@ -360,9 +413,8 @@ async def fsm_2fa_key(message: Message, state: FSMContext) -> None:
     lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
     key = message.text.strip() if message.text else ""
     if not key:
-        bot_settings = await _fetch_task_settings()
+        bot_settings, data = await asyncio.gather(_fetch_task_settings(), state.get_data())
         strike_limit = _safe_strike_limit(bot_settings, 5)
-        data = await state.get_data()
         card_text = _format_clean_task_card(data, lang, strike_limit=strike_limit)
         await _edit_task_panel(
             message.bot,  # type: ignore[arg-type]
@@ -386,11 +438,10 @@ async def _show_confirmation(
     fallback_chat_id: Optional[int] = None,
     callback_message: Optional[Message] = None,
 ) -> None:
-    data = await state.get_data()
+    data, bot_settings = await asyncio.gather(state.get_data(), _fetch_task_settings())
     sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
     sub_type = sub_type_raw.upper()
 
-    bot_settings = await _fetch_task_settings()
     bdt_rate = parse_bdt_rate(bot_settings)
     strike_limit = _safe_strike_limit(bot_settings, 5)
 
@@ -471,17 +522,16 @@ async def cb_edit_2fa_key(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(SubmissionFSM.confirming, F.data == "sub_confirm:yes")
 async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.answer()
+    _spawn_bg(callback.answer())
     tg_id = callback.from_user.id
-    lang = await get_user_lang(tg_id)
-    data = await state.get_data()
+    lang, data = await asyncio.gather(get_user_lang(tg_id), state.get_data())
     submitted_email = str(data.get("email") or data.get("assigned_email") or "").strip()
     submitted_password = str(data.get("password") or data.get("assigned_password") or "").strip()
     sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
     sub_type_label = sub_type_raw.upper()
     reward_display = str(data.get("reward_display") or "").strip()
 
-    # Disable buttons in place while submitting
+    # Disable buttons in place while submitting (dependent step: submit_account MUST succeed first)
     await _edit_task_panel(
         callback.bot,  # type: ignore[arg-type]
         state,
@@ -524,12 +574,12 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         return
 
-    # 1. Auto-delete the editable task panel message completely
+    # 1. Capture panel coordinates & clear FSM state immediately
     chat_id = data.get("task_chat_id") or (callback.message.chat.id if callback.message else tg_id)
-    await _delete_task_panel(callback.bot, state, callback_message=callback.message)  # type: ignore[arg-type]
+    panel_msg_id = data.get("task_message_id") or (callback.message.message_id if callback.message else None)
     await state.clear()
 
-    # 2. Send ONE separate standalone confirmation message naming the specific Gmail address
+    # 2. Build the ONE separate standalone confirmation message naming the specific Gmail address
     reward_line_en = f"💰 <b>Pending Reward:</b> <b>{reward_display}</b>\n" if reward_display else ""
     reward_line_bn = f"💰 <b>পেন্ডিং পুরস্কার:</b> <b>{reward_display}</b>\n" if reward_display else ""
 
@@ -550,12 +600,19 @@ async def cb_confirm_submit(callback: CallbackQuery, state: FSMContext) -> None:
         "অ্যাডমিন অনুমোদন করলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
         "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করুন!",
     )
-    await callback.bot.send_message(  # type: ignore[union-attr]
-        chat_id=chat_id,
-        text=confirm_msg,
-        parse_mode="HTML",
-        reply_markup=main_menu_keyboard(lang),
-    )
+
+    # Run task panel auto-delete + standalone confirmation message concurrently
+    ops = [
+        callback.bot.send_message(  # type: ignore[union-attr]
+            chat_id=chat_id,
+            text=confirm_msg,
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(lang),
+        )
+    ]
+    if callback.bot is not None and chat_id and panel_msg_id:
+        ops.append(_delete_message_safe(callback.bot, chat_id, panel_msg_id))
+    await asyncio.gather(*ops, return_exceptions=True)
 
 
 # ── Cancel handler (preserved for other flows / legacy inline buttons) ──────
