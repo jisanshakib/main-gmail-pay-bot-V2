@@ -92,7 +92,11 @@ def _format_last_7_days_section(submissions: list[dict], lang: str, max_chars: i
 
 
 @router.message(StateFilter("*"), F.text.in_(BTN_BALANCE))
-async def btn_balance(message: Message, state: FSMContext) -> None:
+async def btn_balance(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     try:
         prev = await state.get_data()
@@ -101,13 +105,21 @@ async def btn_balance(message: Message, state: FSMContext) -> None:
     except Exception:
         pass
 
-    # Parallelize independent reads (short-TTL lang & settings + always-live balance)
-    lang_res, bal_res, settings_res = await asyncio.gather(
-        get_user_lang(tg_id),
-        api.get_balance(tg_id),
-        api.get_settings(),
-        return_exceptions=True,
-    )
+    # Parallelize independent reads; reuse middleware bot_settings when already fetched on this update
+    if isinstance(bot_settings, dict):
+        lang_res, bal_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_balance(tg_id),
+            return_exceptions=True,
+        )
+        settings_res: object = bot_settings
+    else:
+        lang_res, bal_res, settings_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_balance(tg_id),
+            api.get_settings(),
+            return_exceptions=True,
+        )
     lang = lang_res if isinstance(lang_res, str) else "en"
 
     if isinstance(bal_res, APIError):
@@ -151,6 +163,7 @@ async def btn_profile(
     message: Message,
     state: FSMContext,
     fresh_user_info: dict | None = None,
+    bot_settings: dict | None = None,
 ) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     try:
@@ -160,15 +173,31 @@ async def btn_profile(
     except Exception:
         pass
 
-    # Parallelize independent async reads; reuse same-update fresh_user_info if middleware just fetched it
-    if isinstance(fresh_user_info, dict):
+    # Parallelize only the missing independent reads; reuse same-update middleware payloads
+    if isinstance(fresh_user_info, dict) and isinstance(bot_settings, dict):
+        lang_res, subs_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_user_submissions(tg_id, days=7),
+            return_exceptions=True,
+        )
+        info_res: object = fresh_user_info
+        settings_res: object = bot_settings
+    elif isinstance(fresh_user_info, dict):
         lang_res, settings_res, subs_res = await asyncio.gather(
             get_user_lang(tg_id),
             api.get_settings(),
             api.get_user_submissions(tg_id, days=7),
             return_exceptions=True,
         )
-        info_res: object = fresh_user_info
+        info_res = fresh_user_info
+    elif isinstance(bot_settings, dict):
+        lang_res, info_res, subs_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_user_info(tg_id),
+            api.get_user_submissions(tg_id, days=7),
+            return_exceptions=True,
+        )
+        settings_res = bot_settings
     else:
         lang_res, info_res, settings_res, subs_res = await asyncio.gather(
             get_user_lang(tg_id),

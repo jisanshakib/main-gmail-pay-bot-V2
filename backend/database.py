@@ -74,7 +74,9 @@ def _normalize_postgres_url(url: str) -> str:
     if not is_local and "sslmode" not in query_keys:
         query_pairs.append(("sslmode", "require"))
 
-    # Add TCP keepalives so idle connections on Render/Supabase recover cleanly
+    # Add TCP keepalives & fast connect timeout so idle/dead connections recover rapidly on Render/Supabase
+    if "connect_timeout" not in query_keys:
+        query_pairs.append(("connect_timeout", "5"))
     if "keepalives" not in query_keys:
         query_pairs.append(("keepalives", "1"))
     if "keepalives_idle" not in query_keys:
@@ -162,9 +164,11 @@ class DBConnection:
                     _conn_last_used.pop(conn_id, None)
                     self._pool.putconn(self._conn, close=True)
                 else:
-                    # Roll back any uncommitted transaction before returning to pool
+                    # Only send ROLLBACK over network if the PG connection is NOT already idle (status != 0)
                     try:
-                        self._conn.rollback()
+                        tx_status = getattr(getattr(self._conn, "info", None), "transaction_status", None)
+                        if tx_status != 0:
+                            self._conn.rollback()
                     except Exception:
                         _conn_last_used.pop(conn_id, None)
                         self._pool.putconn(self._conn, close=True)
@@ -194,8 +198,8 @@ def _get_pg_pool():
         if psycopg2 is None:
             raise RuntimeError("psycopg2-binary is required for PostgreSQL connections.")
         dsn = _normalize_postgres_url(get_database_url())
-        min_conn = int(os.getenv("DB_POOL_MIN", "1"))
-        max_conn = int(os.getenv("DB_POOL_MAX", "10"))
+        min_conn = int(os.getenv("DB_POOL_MIN", "2"))
+        max_conn = int(os.getenv("DB_POOL_MAX", "20"))
         _pg_pool = psycopg2.pool.ThreadedConnectionPool(min_conn, max_conn, dsn=dsn)
         return _pg_pool
 

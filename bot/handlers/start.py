@@ -57,6 +57,25 @@ _BILINGUAL_LANG_PROMPT = (
     "Please select your preferred language from the bottom menu:"
 )
 
+_SETTINGS_TEXT = {
+    "en": (
+        "⚙️ <b>Settings</b>\n\n"
+        "🌐 <b>Current Language:</b> 🇬🇧 English\n\n"
+        "Choose your preferred language from the bottom menu.\n"
+        "<i>This setting applies only to your account.</i>"
+    ),
+    "bn": (
+        "⚙️ <b>সেটিংস</b>\n\n"
+        "🌐 <b>বর্তমান ভাষা:</b> 🇧🇩 বাংলা (Bangla)\n\n"
+        "নিচের মেনু থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
+        "<i>এই পরিবর্তন শুধুমাত্র আপনার অ্যাকাউন্টের জন্য প্রযোজ্য।</i>"
+    ),
+}
+
+# Small bounded template caches keyed by (lang, dynamic_values_tuple) for <0.01ms About Bot / Channel replies
+_ABOUT_BOT_CACHE: dict[tuple, str] = {}
+_CHANNEL_MSG_CACHE: dict[tuple[str, str], str] = {}
+
 
 async def _sync_user_profile_bg(tg_id: int, username: str, full_name: str) -> None:
     """Non-blocking background sync of Telegram username/full_name for already-registered /start users."""
@@ -276,19 +295,7 @@ async def cb_set_language(callback: CallbackQuery) -> None:
 async def _show_settings(message: Message) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = await get_user_lang(tg_id)
-    current_name = "🇧🇩 বাংলা (Bangla)" if lang == "bn" else "🇬🇧 English"
-
-    text = tr(
-        lang,
-        f"⚙️ <b>Settings</b>\n\n"
-        f"🌐 <b>Current Language:</b> {current_name}\n\n"
-        "Choose your preferred language from the bottom menu.\n"
-        "<i>This setting applies only to your account.</i>",
-        f"⚙️ <b>সেটিংস</b>\n\n"
-        f"🌐 <b>বর্তমান ভাষা:</b> {current_name}\n\n"
-        "নিচের মেনু থেকে আপনার পছন্দের ভাষা বেছে নিন।\n"
-        "<i>এই পরিবর্তন শুধুমাত্র আপনার অ্যাকাউন্টের জন্য প্রযোজ্য।</i>",
-    )
+    text = _SETTINGS_TEXT["bn"] if lang == "bn" else _SETTINGS_TEXT["en"]
     await message.answer(
         text,
         parse_mode="HTML",
@@ -330,8 +337,24 @@ def _parse_int(raw, default: int, minimum: int = 0) -> int:
 
 
 def build_about_bot_text(lang: str, s: dict | None = None) -> str:
-    """Build the full localized 'About Bot / বট সম্পর্কে' guide with live rewards, rules, support & news channel."""
+    """Build (and memoize by active settings tuple) the full localized 'About Bot / বট সম্পর্কে' guide."""
     cfg = s if isinstance(s, dict) else {}
+    norm_lang = "bn" if lang == "bn" else "en"
+    cache_key = (
+        norm_lang,
+        str(cfg.get("usd_to_bdt_rate") or ""),
+        str(cfg.get("normal_rate") or ""),
+        str(cfg.get("two_fa_rate") or ""),
+        str(cfg.get("min_withdrawal") or ""),
+        str(cfg.get("strike_limit") or ""),
+        str(cfg.get("submission_rate_limit_minutes") or ""),
+        str(cfg.get("support_username") or ""),
+        str(cfg.get("news_channel") or cfg.get("channel_link") or ""),
+    )
+    cached = _ABOUT_BOT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     bdt_rate = parse_bdt_rate(cfg)
     normal_rate = _parse_float(cfg.get("normal_rate"), 0.30)
     two_fa_rate = _parse_float(cfg.get("two_fa_rate"), 0.50)
@@ -374,8 +397,8 @@ def build_about_bot_text(lang: str, s: dict | None = None) -> str:
         rl_en = "• 🚦 <b>Rate Limit:</b> Currently no submission cooldown window is active."
         rl_bn = "• 🚦 <b>সাবমিশন লিমিট:</b> বর্তমানে কোনো সাবমিশন কুলডাউন লিমিট চালু নেই।"
 
-    return tr(
-        lang,
+    rendered = tr(
+        norm_lang,
         "ℹ️ <b>About Bot</b>\n\n"
         "📌 <b>How It Works</b>\n"
         "1️⃣ Tap <b>Get Task</b> and choose <b>Normal</b> or <b>2FA</b>.\n"
@@ -423,19 +446,31 @@ def build_about_bot_text(lang: str, s: dict | None = None) -> str:
         "/settings — ভাষা পরিবর্তন করুন (English / বাংলা)\n"
         "/about বা /help — বট সম্পর্কে ও নিয়মাবলী",
     )
+    if len(_ABOUT_BOT_CACHE) >= 16:
+        _ABOUT_BOT_CACHE.clear()
+    _ABOUT_BOT_CACHE[cache_key] = rendered
+    return rendered
 
 
 @router.message(StateFilter("*"), Command("about", "help"))
-async def cmd_help(message: Message, state: FSMContext) -> None:
+async def cmd_help(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     await _clear_non_submitting_state(message, state)
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang_res, settings_res = await asyncio.gather(
-        get_user_lang(tg_id),
-        api.get_settings(),
-        return_exceptions=True,
-    )
-    lang = lang_res if isinstance(lang_res, str) else "en"
-    cfg = settings_res if isinstance(settings_res, dict) else {}
+    if isinstance(bot_settings, dict):
+        lang = await get_user_lang(tg_id)
+        cfg = bot_settings
+    else:
+        lang_res, settings_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_settings(),
+            return_exceptions=True,
+        )
+        lang = lang_res if isinstance(lang_res, str) else "en"
+        cfg = settings_res if isinstance(settings_res, dict) else {}
     text = build_about_bot_text(lang, cfg)
     await message.answer(
         text,
@@ -446,43 +481,62 @@ async def cmd_help(message: Message, state: FSMContext) -> None:
 
 
 @router.message(StateFilter("*"), F.text.in_(BTN_ABOUT_BOT))
-async def btn_help(message: Message, state: FSMContext) -> None:
-    await cmd_help(message, state)
+async def btn_help(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
+    await cmd_help(message, state, bot_settings=bot_settings)
 
 
 @router.message(StateFilter("*"), F.text.in_(BTN_CHANNEL))
-async def btn_channel(message: Message, state: FSMContext) -> None:
+async def btn_channel(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     await _clear_non_submitting_state(message, state)
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    lang_res, settings_res = await asyncio.gather(
-        get_user_lang(tg_id),
-        api.get_settings(),
-        return_exceptions=True,
-    )
-    lang = lang_res if isinstance(lang_res, str) else "en"
-    s = settings_res if isinstance(settings_res, dict) else {}
+    if isinstance(bot_settings, dict):
+        lang = await get_user_lang(tg_id)
+        s = bot_settings
+    else:
+        lang_res, settings_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_settings(),
+            return_exceptions=True,
+        )
+        lang = lang_res if isinstance(lang_res, str) else "en"
+        s = settings_res if isinstance(settings_res, dict) else {}
     link = str(s.get("news_channel") or s.get("channel_link") or "").strip()
 
     if link:
-        safe_display = html.escape(link)
-        if link.startswith(("http://", "https://")):
-            safe_href = html.escape(link, quote=True)
-            rendered = f'<a href="{safe_href}">{safe_display}</a>'
-        elif link.startswith("@"):
-            safe_href = html.escape(f"https://t.me/{link.lstrip('@')}", quote=True)
-            rendered = f'<a href="{safe_href}">{safe_display}</a>'
-        elif link.startswith("t.me/"):
-            safe_href = html.escape(f"https://{link}", quote=True)
-            rendered = f'<a href="{safe_href}">{safe_display}</a>'
-        else:
-            rendered = safe_display
-
-        await message.answer(
-            tr(
+        cache_key = ("bn" if lang == "bn" else "en", link)
+        msg_text = _CHANNEL_MSG_CACHE.get(cache_key)
+        if msg_text is None:
+            safe_display = html.escape(link)
+            if link.startswith(("http://", "https://")):
+                safe_href = html.escape(link, quote=True)
+                rendered = f'<a href="{safe_href}">{safe_display}</a>'
+            elif link.startswith("@"):
+                safe_href = html.escape(f"https://t.me/{link.lstrip('@')}", quote=True)
+                rendered = f'<a href="{safe_href}">{safe_display}</a>'
+            elif link.startswith("t.me/"):
+                safe_href = html.escape(f"https://{link}", quote=True)
+                rendered = f'<a href="{safe_href}">{safe_display}</a>'
+            else:
+                rendered = safe_display
+            msg_text = tr(
                 lang,
                 f"📢 <b>Join our channel:</b>\n{rendered}",
                 f"📢 <b>আমাদের চ্যানেলে যোগ দিন:</b>\n{rendered}",
-            ),
+            )
+            if len(_CHANNEL_MSG_CACHE) >= 16:
+                _CHANNEL_MSG_CACHE.clear()
+            _CHANNEL_MSG_CACHE[cache_key] = msg_text
+
+        await message.answer(
+            msg_text,
             parse_mode="HTML",
             reply_markup=back_to_menu_reply_keyboard(lang),
         )

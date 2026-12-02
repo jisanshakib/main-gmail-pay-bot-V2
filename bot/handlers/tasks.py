@@ -369,7 +369,11 @@ async def _handle_expired_task(message: Message, state: FSMContext, lang: str, *
 # ── 1. "Get Task" button (always starts a fresh task cleanly) ───────────────
 
 @router.message(StateFilter("*"), F.text.in_(BTN_GET_TASK))
-async def btn_get_task(message: Message, state: FSMContext) -> None:
+async def btn_get_task(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = "en"
 
@@ -392,18 +396,26 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
             logger.debug("Prior task cleanup skipped for %s: %s", tg_id, exc)
         await state.clear()
 
-        # Run independent async reads concurrently: short-TTL lang/settings + always-live assign_task
-        lang_res, settings_res, task_res = await asyncio.gather(
-            get_user_lang(tg_id),
-            _fetch_task_settings(),
-            api.assign_task(tg_id),
-            return_exceptions=True,
-        )
+        # Run independent async reads concurrently; reuse middleware bot_settings when already fetched
+        if isinstance(bot_settings, dict):
+            lang_res, task_res = await asyncio.gather(
+                get_user_lang(tg_id),
+                api.assign_task(tg_id),
+                return_exceptions=True,
+            )
+            settings_res: object = bot_settings
+        else:
+            lang_res, settings_res, task_res = await asyncio.gather(
+                get_user_lang(tg_id),
+                _fetch_task_settings(),
+                api.assign_task(tg_id),
+                return_exceptions=True,
+            )
 
         lang = lang_res if isinstance(lang_res, str) and lang_res in ("en", "bn") else "en"
-        bot_settings = settings_res if isinstance(settings_res, dict) else {}
-        strike_limit = _safe_strike_limit(bot_settings, 5)
-        normal_reward_str, two_fa_reward_str, _bdt_rate = _compute_reward_strings(bot_settings)
+        cfg_settings = settings_res if isinstance(settings_res, dict) else {}
+        strike_limit = _safe_strike_limit(cfg_settings, 5)
+        normal_reward_str, two_fa_reward_str, _bdt_rate = _compute_reward_strings(cfg_settings)
 
         if isinstance(task_res, APIError):
             if _is_submission_rate_limit_error(task_res):
@@ -572,18 +584,30 @@ async def msg_task_cancel(message: Message, state: FSMContext) -> None:
 # ── 3. Step 1 -> Step 2: Normal or 2FA chosen via bottom Reply Keyboard ─────
 
 @router.message(SubmissionFSM.choosing_type)
-async def msg_choose_submission_type(message: Message, state: FSMContext) -> None:
+async def msg_choose_submission_type(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     text = (message.text or "").strip()
 
-    lang_res, settings_res, data_res = await asyncio.gather(
-        get_user_lang(tg_id),
-        _fetch_task_settings(),
-        state.get_data(),
-        return_exceptions=True,
-    )
+    if isinstance(bot_settings, dict):
+        lang_res, data_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            state.get_data(),
+            return_exceptions=True,
+        )
+        settings_res: object = bot_settings
+    else:
+        lang_res, settings_res, data_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            _fetch_task_settings(),
+            state.get_data(),
+            return_exceptions=True,
+        )
     lang = lang_res if isinstance(lang_res, str) and lang_res in ("en", "bn") else "en"
-    bot_settings = settings_res if isinstance(settings_res, dict) else {}
+    cfg_settings = settings_res if isinstance(settings_res, dict) else {}
     data = data_res if isinstance(data_res, dict) else {}
 
     if _is_task_expired(data):
@@ -595,7 +619,7 @@ async def msg_choose_submission_type(message: Message, state: FSMContext) -> Non
     elif text.startswith(TASK_2FA_PREFIXES):
         sub_type = "2fa"
     else:
-        normal_str, two_fa_str, _ = _compute_reward_strings(bot_settings)
+        normal_str, two_fa_str, _ = _compute_reward_strings(cfg_settings)
         await _update_bottom_keyboard(
             message,
             state,
@@ -613,7 +637,7 @@ async def msg_choose_submission_type(message: Message, state: FSMContext) -> Non
     password = data.get("assigned_password") or data.get("password") or ""
     await state.update_data(submission_type=sub_type, email=email, password=password)
 
-    strike_limit = _safe_strike_limit(bot_settings, 5)
+    strike_limit = _safe_strike_limit(cfg_settings, 5)
     updated_data = {**data, "submission_type": sub_type, "email": email, "password": password}
     card_text = _format_clean_task_card(updated_data, lang, strike_limit=strike_limit)
 
@@ -645,7 +669,11 @@ async def msg_choose_submission_type(message: Message, state: FSMContext) -> Non
 # ── 4. Step 2 Normal -> Step 3: "Confirm If Everything Is Ready" ─────────────
 
 @router.message(SubmissionFSM.reviewing_task)
-async def msg_ready_confirm(message: Message, state: FSMContext) -> None:
+async def msg_ready_confirm(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     text = (message.text or "").strip()
 
@@ -673,13 +701,17 @@ async def msg_ready_confirm(message: Message, state: FSMContext) -> None:
         )
         return
 
-    await _show_confirmation(message, state, lang, data=data)
+    await _show_confirmation(message, state, lang, data=data, bot_settings=bot_settings)
 
 
 # ── 5. Step 2 2FA -> Step 3: 2FA secret key input ───────────────────────────
 
 @router.message(SubmissionFSM.waiting_2fa_key)
-async def fsm_2fa_key(message: Message, state: FSMContext) -> None:
+async def fsm_2fa_key(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang_res, data_res = await asyncio.gather(
         get_user_lang(tg_id), state.get_data(), return_exceptions=True
@@ -707,30 +739,44 @@ async def fsm_2fa_key(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(secret_key_2fa=key)
-    await _show_confirmation(message, state, lang, data={**data, "secret_key_2fa": key})
+    await _show_confirmation(
+        message, state, lang, data={**data, "secret_key_2fa": key}, bot_settings=bot_settings
+    )
 
 
 # ── 6. Confirmation Step: Gmail + Certainty + USD & BDT Reward + Warning ────
 
-async def _show_confirmation(message: Message, state: FSMContext, lang: str, *, data: Optional[dict] = None) -> None:
-    if isinstance(data, dict):
-        bot_settings = await _fetch_task_settings()
+async def _show_confirmation(
+    message: Message,
+    state: FSMContext,
+    lang: str,
+    *,
+    data: Optional[dict] = None,
+    bot_settings: Optional[dict] = None,
+) -> None:
+    if isinstance(data, dict) and isinstance(bot_settings, dict):
+        cfg_settings = bot_settings
+    elif isinstance(data, dict):
+        cfg_settings = await _fetch_task_settings()
+    elif isinstance(bot_settings, dict):
+        data = await state.get_data()
+        cfg_settings = bot_settings
     else:
         data_res, settings_res = await asyncio.gather(
             state.get_data(), _fetch_task_settings(), return_exceptions=True
         )
         data = data_res if isinstance(data_res, dict) else {}
-        bot_settings = settings_res if isinstance(settings_res, dict) else {}
+        cfg_settings = settings_res if isinstance(settings_res, dict) else {}
 
     sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
     sub_type = sub_type_raw.upper()
 
-    bdt_rate = parse_bdt_rate(bot_settings)
-    strike_limit = _safe_strike_limit(bot_settings, 5)
+    bdt_rate = parse_bdt_rate(cfg_settings)
+    strike_limit = _safe_strike_limit(cfg_settings, 5)
 
     default_reward = 0.50 if sub_type_raw == "2fa" else 0.30
     reward_key = "two_fa_rate" if sub_type_raw == "2fa" else "normal_rate"
-    reward_usd = _safe_float(bot_settings.get(reward_key), default_reward)
+    reward_usd = _safe_float(cfg_settings.get(reward_key), default_reward)
     reward_display = format_usd_bdt(reward_usd, bdt_rate)
     rate_display = format_rate(bdt_rate)
 
@@ -794,7 +840,11 @@ async def _show_confirmation(message: Message, state: FSMContext, lang: str, *, 
 # ── 7. Final Submit / Edit 2FA Key via bottom Reply Keyboard ────────────────
 
 @router.message(SubmissionFSM.confirming)
-async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
+async def msg_confirm_or_edit(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     text = (message.text or "").strip()
 
@@ -815,8 +865,8 @@ async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
     sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
 
     if sub_type_raw == "2fa" and text in BTN_TASK_EDIT_2FA:
-        bot_settings = await _fetch_task_settings()
-        strike_limit = _safe_strike_limit(bot_settings, 5)
+        cfg_settings = bot_settings if isinstance(bot_settings, dict) else await _fetch_task_settings()
+        strike_limit = _safe_strike_limit(cfg_settings, 5)
         card_text = _format_clean_task_card(data, lang, strike_limit=strike_limit)
         await asyncio.gather(
             _edit_task_panel(message.bot, state, card_text, fallback_chat_id=message.chat.id, data=data),

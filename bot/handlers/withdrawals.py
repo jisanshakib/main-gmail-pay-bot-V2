@@ -90,7 +90,11 @@ async def msg_wd_cancel(message: Message, state: FSMContext) -> None:
 # ── Entry point ─────────────────────────────────────────────────────────────
 
 @router.message(StateFilter("*"), F.text.in_(BTN_WITHDRAW))
-async def btn_withdraw(message: Message, state: FSMContext) -> None:
+async def btn_withdraw(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     try:
         prev = await state.get_data()
@@ -99,13 +103,21 @@ async def btn_withdraw(message: Message, state: FSMContext) -> None:
     except Exception:
         pass
 
-    # Parallelize independent reads (short-TTL lang/settings + always-live balance)
-    lang_res, bal_res, settings_res = await asyncio.gather(
-        get_user_lang(tg_id),
-        api.get_balance(tg_id),
-        api.get_settings(),
-        return_exceptions=True,
-    )
+    # Parallelize independent reads; reuse middleware bot_settings when already fetched on this update
+    if isinstance(bot_settings, dict):
+        lang_res, bal_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_balance(tg_id),
+            return_exceptions=True,
+        )
+        settings_res: object = bot_settings
+    else:
+        lang_res, bal_res, settings_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_balance(tg_id),
+            api.get_settings(),
+            return_exceptions=True,
+        )
     lang = lang_res if isinstance(lang_res, str) else "en"
 
     if isinstance(bal_res, BaseException) or not isinstance(bal_res, dict):
@@ -267,7 +279,11 @@ async def fsm_address(message: Message, state: FSMContext) -> None:
 # ── Amount ──────────────────────────────────────────────────────────────────
 
 @router.message(WithdrawalFSM.waiting_amount)
-async def fsm_amount(message: Message, state: FSMContext) -> None:
+async def fsm_amount(
+    message: Message,
+    state: FSMContext,
+    bot_settings: dict | None = None,
+) -> None:
     lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
     raw = (message.text or "").strip().replace("$", "").replace(",", "")
     try:
@@ -311,19 +327,29 @@ async def fsm_amount(message: Message, state: FSMContext) -> None:
         return
 
     await state.update_data(amount=amount)
-    await _show_wd_confirmation(message, state, lang)
+    await _show_wd_confirmation(message, state, lang, bot_settings=bot_settings)
 
 
 # ── Confirmation (via bottom Reply Keyboard) ────────────────────────────────
 
-async def _show_wd_confirmation(message: Message, state: FSMContext, lang: str) -> None:
-    data, settings_res = await asyncio.gather(
-        state.get_data(),
-        api.get_settings(),
-        return_exceptions=True,
-    )
-    if not isinstance(data, dict):
+async def _show_wd_confirmation(
+    message: Message,
+    state: FSMContext,
+    lang: str,
+    *,
+    bot_settings: dict | None = None,
+) -> None:
+    if isinstance(bot_settings, dict):
         data = await state.get_data()
+        settings_res: object = bot_settings
+    else:
+        data, settings_res = await asyncio.gather(
+            state.get_data(),
+            api.get_settings(),
+            return_exceptions=True,
+        )
+        if not isinstance(data, dict):
+            data = await state.get_data()
     method_label = _METHOD_LABELS.get(data["method"], data["method"])
     amount = _parse_float(data.get("amount"), 0.0)
 

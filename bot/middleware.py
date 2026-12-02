@@ -67,6 +67,10 @@ class BotMaintenanceMiddleware(BaseMiddleware):
             logger.debug("Maintenance check skipped (settings fetch failed): %s", exc)
             return await handler(event, data)
 
+        # Share already-fetched settings with all downstream handlers on this exact update (0 duplicate calls)
+        if isinstance(cfg, dict):
+            data["bot_settings"] = cfg
+
         if not is_bot_stopped_value(cfg.get("bot_stopped")):
             return await handler(event, data)
 

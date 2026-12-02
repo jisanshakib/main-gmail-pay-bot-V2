@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -22,7 +22,17 @@ load_dotenv()
 
 from .cache import refresh_settings_and_welcome_cache
 from .database import _get_core_db, close_pool, init_databases
+from .fast_json import dumps_bytes, loads as fast_json_loads
 from .routes import admin, bot as bot_routes, owner
+
+
+class FastJSONResponse(Response):
+    """Low-latency JSON response using orjson/ujson when installed (stdlib json fallback)."""
+
+    media_type = "application/json"
+
+    def render(self, content) -> bytes:
+        return dumps_bytes(content)
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +77,14 @@ async def _start_embedded_bot() -> None:
 
     _tg_update_cls = Update
 
-    # Point bot HTTP client to local loopback inside the Render container unless explicitly overridden
+    # Point bot HTTP client to local loopback inside the Render container unless explicitly overridden.
+    # When running locally in the same process without a remote API_BASE_URL, enable zero-HTTP direct dispatch.
     port = os.getenv("PORT", "8000").strip() or "8000"
-    api_base = os.getenv("API_BASE_URL", "").strip() or f"http://127.0.0.1:{port}"
+    explicit_api = os.getenv("API_BASE_URL", "").strip()
+    api_base = explicit_api or f"http://127.0.0.1:{port}"
+    use_direct = (not explicit_api) or ("127.0.0.1" in explicit_api) or ("localhost" in explicit_api)
     bot_api._base = api_base.rstrip("/")
-    bot_api.set_embedded(True)
+    bot_api.set_embedded(True, direct_dispatch=use_direct)
     await bot_api.start()
 
     # Pre-warm persistent zero-expiry /start welcome cache from DB so the very first /start is instant
@@ -158,6 +171,7 @@ app = FastAPI(
     description="Backend API & Telegram Bot webhook service backed by Supabase PostgreSQL on Render.",
     version="2.0.0",
     lifespan=lifespan,
+    default_response_class=FastJSONResponse,
 )
 
 # CORS — allow desktop app and admin tools
@@ -220,8 +234,11 @@ async def telegram_webhook(request: Request):
     if update_cls is None:
         from aiogram.types import Update as update_cls
 
-    body = await request.json()
-    update = update_cls.model_validate(body, context={"bot": _tg_bot})
+    raw_body = await request.body()
+    if hasattr(update_cls, "model_validate_json"):
+        update = update_cls.model_validate_json(raw_body, context={"bot": _tg_bot})
+    else:
+        update = update_cls.model_validate(fast_json_loads(raw_body), context={"bot": _tg_bot})
     await _tg_dp.feed_update(bot=_tg_bot, update=update)
     return {"ok": True}
 
