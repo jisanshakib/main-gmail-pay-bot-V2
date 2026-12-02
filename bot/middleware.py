@@ -59,7 +59,10 @@ class BotMaintenanceMiddleware(BaseMiddleware):
         data: Dict[str, Any],
     ) -> Any:
         try:
-            cfg = await api.get_settings(max_age=5.0)
+            # Embedded Render bot gets instant 0ms push invalidation from backend/cache.py;
+            # standalone bots use a tight 5s staleness bound to pick up Stop/Start quickly.
+            max_age = None if api.is_embedded else 5.0
+            cfg = await api.get_settings(max_age=max_age)
         except Exception as exc:
             logger.debug("Maintenance check skipped (settings fetch failed): %s", exc)
             return await handler(event, data)
@@ -97,12 +100,31 @@ class BotMaintenanceMiddleware(BaseMiddleware):
 
 # ── Ban-check cache (telegram_id → (is_banned, expires_at)) ─────────────────
 
+_MAX_MW_CACHE_SIZE = 10000
 _ban_cache: Dict[int, tuple[bool, float]] = {}
+
+
+def _prune_ttl_dict(store: Dict[int, tuple[Any, float]], now: float) -> None:
+    if len(store) < _MAX_MW_CACHE_SIZE:
+        return
+    expired = [k for k, (_, exp) in store.items() if now >= exp]
+    for k in expired:
+        store.pop(k, None)
+    if len(store) >= _MAX_MW_CACHE_SIZE:
+        for k in list(store.keys())[: _MAX_MW_CACHE_SIZE // 5]:
+            store.pop(k, None)
+
+
+def seed_ban_cache(telegram_id: int, is_banned: bool) -> None:
+    """Seed per-user ban cache (avoids duplicate user-info lookup right after registration)."""
+    now = time.monotonic()
+    _prune_ttl_dict(_ban_cache, now)
+    _ban_cache[int(telegram_id)] = (bool(is_banned), now + settings.BAN_CACHE_TTL)
 
 
 def invalidate_ban_cache(telegram_id: int) -> None:
     """Immediately drop cached ban status for *telegram_id* after ban/unban or auto-ban."""
-    _ban_cache.pop(telegram_id, None)
+    _ban_cache.pop(int(telegram_id), None)
 
 
 def _get_tg_id(event: TelegramObject) -> int | None:
@@ -118,7 +140,7 @@ def _get_tg_id(event: TelegramObject) -> int | None:
 
 
 class BanCheckMiddleware(BaseMiddleware):
-    """Block banned users from using the bot. Caches results with TTL."""
+    """Block banned users from using the bot. Caches results with TTL and warms language cache."""
 
     async def __call__(
         self,
@@ -135,10 +157,20 @@ class BanCheckMiddleware(BaseMiddleware):
         if cached and cached[1] > now:
             is_banned = cached[0]
         else:
+            is_banned = False
             try:
-                is_banned = await api.check_ban(tg_id)
+                info = await api.get_user_info(tg_id)
+                if isinstance(info, dict):
+                    is_banned = bool(info.get("is_banned", False))
+                    # Reuse freshly fetched profile within this exact update & warm language cache
+                    data["fresh_user_info"] = info
+                    if info.get("language"):
+                        cache_user_lang(tg_id, info.get("language"))
+            except APIError:
+                is_banned = False
             except Exception:
                 is_banned = False
+            _prune_ttl_dict(_ban_cache, now)
             _ban_cache[tg_id] = (is_banned, now + settings.BAN_CACHE_TTL)
 
         if is_banned:
@@ -176,10 +208,19 @@ class RateLimitMiddleware(BaseMiddleware):
         now = time.monotonic()
         last = _rate_cache.get(tg_id, 0.0)
         if now - last < settings.RATE_LIMIT_SECONDS:
-            # Silently drop
+            # Silently drop spam burst
             if isinstance(event, CallbackQuery):
                 await event.answer("⏳ Slow down, please.", show_alert=False)
             return
+
+        if len(_rate_cache) >= _MAX_MW_CACHE_SIZE and tg_id not in _rate_cache:
+            cutoff = now - max(60.0, settings.RATE_LIMIT_SECONDS * 10)
+            stale = [k for k, ts in _rate_cache.items() if ts < cutoff]
+            for k in stale:
+                _rate_cache.pop(k, None)
+            if len(_rate_cache) >= _MAX_MW_CACHE_SIZE:
+                for k in list(_rate_cache.keys())[: _MAX_MW_CACHE_SIZE // 5]:
+                    _rate_cache.pop(k, None)
 
         _rate_cache[tg_id] = now
         return await handler(event, data)
@@ -199,6 +240,10 @@ def is_user_registered(telegram_id: int) -> bool:
 def mark_user_registered(telegram_id: int, username: str = "", full_name: str = "") -> None:
     """Record that *telegram_id* is registered along with their last synced profile fields."""
     tid = int(telegram_id)
+    if tid not in _registered and len(_registered) >= _MAX_MW_CACHE_SIZE:
+        for old_id in list(_registered)[: _MAX_MW_CACHE_SIZE // 5]:
+            _registered.discard(old_id)
+            _registered_profiles.pop(old_id, None)
     _registered.add(tid)
     _registered_profiles[tid] = (username or "", (full_name or "").strip())
 
@@ -232,6 +277,7 @@ class AutoRegisterMiddleware(BaseMiddleware):
                 mark_user_registered(tg_id, username or "", full_name=full_name)
                 if isinstance(user_data, dict):
                     data["registered_user"] = user_data
+                    seed_ban_cache(tg_id, bool(user_data.get("is_banned", False)))
                     if user_data.get("language"):
                         cache_user_lang(tg_id, user_data.get("language"))
             except Exception as exc:

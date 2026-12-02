@@ -11,11 +11,40 @@ import html
 import json
 import logging
 import os
+import threading
 import urllib.error
 import urllib.request
 from typing import Optional
 
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+except ImportError:  # pragma: no cover
+    requests = None
+    HTTPAdapter = None
+
 logger = logging.getLogger(__name__)
+
+_session_lock = threading.Lock()
+_http_session = None
+
+
+def _get_http_session():
+    """Return a persistent pooled requests.Session if requests is installed, else None."""
+    global _http_session
+    if requests is None:
+        return None
+    if _http_session is not None:
+        return _http_session
+    with _session_lock:
+        if _http_session is None:
+            sess = requests.Session()
+            if HTTPAdapter is not None:
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+            _http_session = sess
+        return _http_session
 
 
 def _esc(val: object) -> str:
@@ -24,7 +53,7 @@ def _esc(val: object) -> str:
 
 def send_telegram_notification(telegram_id: int | None, text: str) -> bool:
     """Send an HTML notification message to *telegram_id* via the Telegram Bot API.
-    Returns True if delivered, False otherwise. Never raises."""
+    Reuses a persistent TLS connection pool when available. Returns True if delivered, False otherwise. Never raises."""
     if not telegram_id:
         return False
     try:
@@ -40,13 +69,29 @@ def send_telegram_notification(telegram_id: int | None, text: str) -> bool:
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({
+    payload_dict = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    }).encode("utf-8")
+    }
 
+    sess = _get_http_session()
+    if sess is not None:
+        try:
+            resp = sess.post(url, json=payload_dict, timeout=8)
+            if 200 <= resp.status_code < 300:
+                return True
+            logger.warning(
+                "[NOTIFY] Telegram API HTTP %s for chat_id=%s: %s",
+                resp.status_code, chat_id, (resp.text or "")[:200],
+            )
+            return False
+        except Exception as exc:
+            logger.warning("[NOTIFY] Failed to notify chat_id=%s: %s", chat_id, exc)
+            return False
+
+    payload = json.dumps(payload_dict).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,

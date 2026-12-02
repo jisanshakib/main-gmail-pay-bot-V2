@@ -28,7 +28,7 @@ from ..cache import (
     set_cached_user_submissions,
     set_persistent_welcome_payload,
 )
-from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
+from ..database import ensure_gmail_schema, get_core_db, get_db, get_gmail_db
 from ..models import (
     AssignTaskResponse,
     BalanceResponse,
@@ -264,7 +264,7 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
     set_cached_user_lang(telegram_id, lang)
 
     row = db.execute(
-        "SELECT telegram_id, username, language, main_balance, pending_balance, "
+        "SELECT telegram_id, username, full_name, language, main_balance, pending_balance, "
         "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
         "FROM users WHERE telegram_id = ?",
         [telegram_id],
@@ -272,14 +272,15 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
     return UserResponse(
         telegram_id=int(row[0]),
         username=row[1],
-        language=row[2],
-        main_balance=_safe_float(row[3]),
-        pending_balance=_safe_float(row[4]),
-        total_completed_gmails=int(row[5] or 0),
-        total_strikes=int(row[6] or 0),
-        is_banned=bool(row[7]),
-        block_until=row[8],
-        created_at=row[9],
+        full_name=row[2],
+        language=row[3],
+        main_balance=_safe_float(row[4]),
+        pending_balance=_safe_float(row[5]),
+        total_completed_gmails=int(row[6] or 0),
+        total_strikes=int(row[7] or 0),
+        is_banned=bool(row[8]),
+        block_until=row[9],
+        created_at=row[10],
     )
 
 
@@ -332,12 +333,21 @@ def get_welcome_message(request: Request, response: Response, db=Depends(get_cor
     return payload
 
 
-@router.get("/assign-task/{telegram_id}", response_model=AssignTaskResponse)
-def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_gmail_db)):
-    """Assign a persistent recovery Gmail + generated account credentials to a user for task creation."""
-    ensure_gmail_schema(gmail)
+def _get_cached_setting_float(db, key_name: str, default: float = 0.0) -> float:
+    """Read a numeric setting from short-TTL backend cache, falling back to DB only on cache miss."""
+    cached = get_cached_settings()
+    if cached is not None and cached.get(key_name) not in (None, ""):
+        return _safe_float(cached.get(key_name), default)
+    row = db.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [key_name]).fetchone()
+    return _safe_float(row[0] if row else None, default)
 
-    row = core.execute(
+
+@router.get("/assign-task/{telegram_id}", response_model=AssignTaskResponse)
+def assign_task(telegram_id: int, db=Depends(get_db)):
+    """Assign a persistent recovery Gmail + generated account credentials using a single pooled DB connection."""
+    ensure_gmail_schema(db)
+
+    row = db.execute(
         "SELECT is_banned, total_strikes, block_until FROM users WHERE telegram_id = ?",
         [telegram_id],
     ).fetchone()
@@ -369,16 +379,15 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
         except Exception:
             pass
         # Restriction expired or unparseable — clear it
-        core.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [telegram_id])
-        core.commit()
+        db.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [telegram_id])
 
     # Enforce per-user rolling submission rate limit (max 2 Gmails per configured N-minute window)
-    _check_submission_rate_limit(telegram_id, core, gmail)
+    _check_submission_rate_limit(telegram_id, db, db)
 
     # Unlimited pending tasks allowed up to the rolling rate-limit window.
     # Pick an active persistent recovery email (least-used first for even rotation).
     # Recovery emails stay permanently active and reusable — they are NOT consumed on assignment.
-    rec_row = gmail.execute(
+    rec_row = db.execute(
         "SELECT id, email FROM recovery_emails "
         "WHERE COALESCE(is_active, 1) = 1 "
         "ORDER BY COALESCE(usage_count, 0) ASC, id ASC LIMIT 1"
@@ -393,15 +402,15 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
     expires_iso = (now_dt + timedelta(seconds=TASK_EXPIRY_SECONDS)).isoformat()
-    gmail.execute(
+    db.execute(
         "UPDATE recovery_emails "
         "SET usage_count = COALESCE(usage_count, 0) + 1, last_used_at = ? "
         "WHERE id = ?",
         [now_iso, rec_id],
     )
-    gmail.commit()
+    db.commit()
 
-    first_name, last_name, email, password = _generate_gmail_credentials(gmail)
+    first_name, last_name, email, password = _generate_gmail_credentials(db)
 
     return AssignTaskResponse(
         email=email,
@@ -415,9 +424,9 @@ def assign_task(telegram_id: int, core=Depends(get_core_db), gmail=Depends(get_g
 
 
 @router.post("/submit", response_model=MessageResponse)
-def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmail=Depends(get_gmail_db)):
-    """Submit a completed gmail account (normal or 2fa)."""
-    ensure_gmail_schema(gmail)
+def submit_account(submission: SubmissionCreate, db=Depends(get_db)):
+    """Submit a completed gmail account (normal or 2fa) in a single atomic DB transaction."""
+    ensure_gmail_schema(db)
     now = datetime.now(timezone.utc).isoformat()
 
     sub_type = (submission.submission_type or "").strip().lower()
@@ -447,7 +456,7 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
                 )
 
     # Check user exists and is not banned/restricted (unlimited pending submissions allowed)
-    user = core.execute(
+    user = db.execute(
         "SELECT telegram_id, is_banned, block_until FROM users WHERE telegram_id = ?",
         [submission.telegram_id],
     ).fetchone()
@@ -473,15 +482,18 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
             raise
         except Exception:
             pass
-        core.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [submission.telegram_id])
-        core.commit()
+        db.execute("UPDATE users SET block_until = NULL WHERE telegram_id = ?", [submission.telegram_id])
 
     # Enforce per-user rolling submission rate limit (max 2 Gmails per configured N-minute window)
-    _check_submission_rate_limit(submission.telegram_id, core, gmail)
+    _check_submission_rate_limit(submission.telegram_id, db, db)
 
-    # Insert submission — UNIQUE constraint on email prevents duplicates
+    # Read reward rate from short-TTL settings cache (falls back to DB on miss)
+    rate_key = "normal_rate" if sub_type == "normal" else "two_fa_rate"
+    rate = _get_cached_setting_float(db, rate_key, 0.0)
+
+    # Insert submission + credit pending_balance in ONE atomic transaction
     try:
-        gmail.execute(
+        db.execute(
             """
             INSERT INTO submissions (
                 telegram_id, submission_type, email, password,
@@ -491,23 +503,18 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
             """,
             [submission.telegram_id, sub_type, email, password, recovery_email, secret_key_2fa, now],
         )
-        gmail.commit()
+        db.execute(
+            "UPDATE users SET pending_balance = COALESCE(pending_balance, 0) + ? WHERE telegram_id = ?",
+            [rate, submission.telegram_id],
+        )
+        db.commit()
     except Exception as e:
-        gmail.rollback()
+        db.rollback()
         err_up = str(e).upper()
         if getattr(e, "pgcode", None) == "23505" or "UNIQUE" in err_up or "DUPLICATE KEY" in err_up:
             raise HTTPException(status_code=409, detail="This email has already been submitted")
         raise
 
-    # Add rate to pending_balance
-    rate_key = "normal_rate" if sub_type == "normal" else "two_fa_rate"
-    rate_row = core.execute("SELECT key_value FROM bot_settings WHERE key_name = ?", [rate_key]).fetchone()
-    rate = _safe_float(rate_row[0] if rate_row else None, 0.0)
-    core.execute(
-        "UPDATE users SET pending_balance = COALESCE(pending_balance, 0) + ? WHERE telegram_id = ?",
-        [rate, submission.telegram_id],
-    )
-    core.commit()
     invalidate_user_cache(submission.telegram_id)
 
     return MessageResponse(message="Submission received successfully")
@@ -515,35 +522,39 @@ def submit_account(submission: SubmissionCreate, core=Depends(get_core_db), gmai
 
 @router.post("/withdraw-request", response_model=MessageResponse)
 def withdraw_request(req: WithdrawalRequest, db=Depends(get_core_db)):
-    """Create a withdrawal request enforcing the configurable min_withdrawal setting."""
+    """Create a withdrawal request with atomic balance deduction & cached min_withdrawal lookup."""
     now = datetime.now(timezone.utc).isoformat()
+
+    if not math.isfinite(req.amount) or req.amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be positive")
+    req_amount = round(float(req.amount), 2)
 
     row = db.execute("SELECT main_balance FROM users WHERE telegram_id = ?", [req.telegram_id]).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
 
     main_balance = _safe_float(row[0], 0.0)
-    if req.amount <= 0:
-        raise HTTPException(status_code=400, detail="Amount must be positive")
-
-    # Check min withdrawal
-    min_row = db.execute("SELECT key_value FROM bot_settings WHERE key_name = 'min_withdrawal'").fetchone()
-    min_wd = _safe_float(min_row[0] if min_row else None, 0.0)
-    if req.amount < min_wd:
+    min_wd = _get_cached_setting_float(db, "min_withdrawal", 0.0)
+    if req_amount < min_wd:
         raise HTTPException(status_code=400, detail=f"Minimum withdrawal is ${min_wd:.2f}")
 
-    if req.amount > main_balance:
+    if req_amount > main_balance:
         raise HTTPException(status_code=400, detail=f"Insufficient balance. Available: ${main_balance:.2f}")
 
-    # Deduct and create request
-    db.execute(
-        "UPDATE users SET main_balance = COALESCE(main_balance, 0) - ? WHERE telegram_id = ?",
-        [req.amount, req.telegram_id],
+    # Atomic conditional deduction prevents concurrent double-withdrawal overdrafts
+    cur = db.execute(
+        "UPDATE users SET main_balance = COALESCE(main_balance, 0) - ? "
+        "WHERE telegram_id = ? AND COALESCE(main_balance, 0) >= ?",
+        [req_amount, req.telegram_id, req_amount],
     )
+    if getattr(cur, "rowcount", 1) == 0:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Insufficient balance for this withdrawal.")
+
     db.execute(
         "INSERT INTO withdrawals (telegram_id, method, wallet_or_number, amount, status, requested_at) "
         "VALUES (?, ?, ?, ?, 'pending', ?)",
-        [req.telegram_id, req.method, req.wallet_or_number, req.amount, now],
+        [req.telegram_id, req.method, req.wallet_or_number, req_amount, now],
     )
     db.commit()
     invalidate_user_cache(req.telegram_id)

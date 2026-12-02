@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import re
@@ -125,6 +126,20 @@ class CachedWelcomeMessage:
     banner_file_id: Optional[str] = None
 
 
+def _format_channel_href(raw_link: str) -> str:
+    """Normalize @channel handles or URLs into a valid Telegram HTML href."""
+    link = (raw_link or "").strip()
+    if not link:
+        return ""
+    if link.startswith(("http://", "https://")):
+        return html.escape(link, quote=True)
+    if link.startswith("@"):
+        return html.escape(f"https://t.me/{link.lstrip('@')}", quote=True)
+    if link.startswith("t.me/"):
+        return html.escape(f"https://{link}", quote=True)
+    return html.escape(f"https://t.me/{link}", quote=True)
+
+
 def build_welcome_message(
     lang: str,
     settings_dict: Optional[Dict[str, Any]],
@@ -138,7 +153,7 @@ def build_welcome_message(
     ver = version or compute_welcome_version(s)
     placeholders = _build_placeholders(s)
 
-    bot_name = str(s.get("bot_name") or "").strip() or "Gmail Bot"
+    bot_name = html.escape(str(s.get("bot_name") or "").strip() or "Gmail Bot")
 
     # Optional per-language welcome overrides (if configured via API), falling back to bot_description
     raw_description = (
@@ -173,17 +188,19 @@ def build_welcome_message(
             tr(norm_lang, f"📰 <b>Latest News:</b> {news}\n", f"📰 <b>সর্বশেষ খবর:</b> {news}\n")
         )
     if channel_link:
+        safe_href = _format_channel_href(channel_link)
         lines.append(
             tr(
                 norm_lang,
-                f"📢 <b>Join our channel:</b> <a href=\"{channel_link}\">Click Here</a>\n",
-                f"📢 <b>আমাদের চ্যানেলে যোগ দিন:</b> <a href=\"{channel_link}\">এখানে ক্লিক করুন</a>\n",
+                f'📢 <b>Join our channel:</b> <a href="{safe_href}">Click Here</a>\n',
+                f'📢 <b>আমাদের চ্যানেলে যোগ দিন:</b> <a href="{safe_href}">এখানে ক্লিক করুন</a>\n',
             )
         )
     if support_user:
-        handle = support_user if support_user.startswith("@") else f"@{support_user}"
+        handle = support_user if support_user.startswith(("@", "http://", "https://")) else f"@{support_user}"
+        safe_handle = html.escape(handle)
         lines.append(
-            tr(norm_lang, f"🛟 <b>Support:</b> {handle}\n", f"🛟 <b>সাপোর্ট:</b> {handle}\n")
+            tr(norm_lang, f"🛟 <b>Support:</b> {safe_handle}\n", f"🛟 <b>সাপোর্ট:</b> {safe_handle}\n")
         )
     lines.append(
         tr(norm_lang, "Use the menu below to get started. ⬇️", "শুরু করতে নিচের মেনু ব্যবহার করুন। ⬇️")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 
 from bot.i18n import MENU_LABELS, tr
@@ -9,6 +11,7 @@ from bot.i18n import MENU_LABELS, tr
 
 # ── Main menu (reply keyboard – Settings placed at the very bottom) ──────────
 
+@lru_cache(maxsize=4)
 def main_menu_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
     return ReplyKeyboardMarkup(
@@ -25,6 +28,7 @@ def main_menu_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
 
 # ── Bottom Reply Keyboards for Settings, Balance, Profile, Channel, Help & Withdraw ─
 
+@lru_cache(maxsize=4)
 def back_to_menu_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Clean bottom Reply Keyboard with Back to Main Menu button."""
     return ReplyKeyboardMarkup(
@@ -36,6 +40,7 @@ def back_to_menu_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=8)
 def language_reply_keyboard(show_back: bool = False, lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard for language selection (English / বাংলা) and optional Back to Menu."""
     rows = [
@@ -50,6 +55,7 @@ def language_reply_keyboard(show_back: bool = False, lang: str = "en") -> ReplyK
     )
 
 
+@lru_cache(maxsize=4)
 def balance_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard shown on Balance view (Withdraw, Profile, Back to Menu)."""
     labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
@@ -63,6 +69,7 @@ def balance_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=4)
 def profile_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard shown on Profile view (Get Task, Balance, Back to Menu)."""
     labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
@@ -76,6 +83,7 @@ def profile_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=4)
 def help_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard shown on About Bot view (Get Task, Settings, Back to Menu)."""
     labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]
@@ -89,6 +97,7 @@ def help_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=4)
 def withdrawal_method_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard for selecting withdrawal method + Cancel / Back to Menu."""
     return ReplyKeyboardMarkup(
@@ -105,6 +114,7 @@ def withdrawal_method_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=4)
 def withdrawal_cancel_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard during withdrawal address / amount entry."""
     return ReplyKeyboardMarkup(
@@ -119,6 +129,7 @@ def withdrawal_cancel_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=4)
 def withdrawal_confirm_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard for withdrawal summary confirmation."""
     return ReplyKeyboardMarkup(
@@ -158,6 +169,7 @@ def language_selection_keyboard(show_back: bool = False, lang: str = "en") -> In
 
 # ── Dynamic Bottom Reply Keyboards for Active Task Steps ─────────────────────
 
+@lru_cache(maxsize=32)
 def task_type_reply_keyboard(
     lang: str,
     normal_reward_display: str,
@@ -186,6 +198,7 @@ def task_type_reply_keyboard(
     )
 
 
+@lru_cache(maxsize=4)
 def task_ready_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard for Normal task review step + Cancel."""
     return ReplyKeyboardMarkup(
@@ -206,6 +219,7 @@ def task_ready_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=4)
 def task_2fa_key_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard while awaiting the 2FA secret key + Cancel."""
     return ReplyKeyboardMarkup(
@@ -217,6 +231,7 @@ def task_2fa_key_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     )
 
 
+@lru_cache(maxsize=8)
 def task_final_confirm_reply_keyboard(lang: str = "en", allow_edit_2fa: bool = False) -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard for final confirmation step + Cancel (before submitting to admin)."""
     rows = [

@@ -60,7 +60,7 @@ class Settings:
         default_factory=lambda: int(os.getenv("API_RETRIES", "2"))
     )
     RATE_LIMIT_SECONDS: float = field(
-        default_factory=lambda: float(os.getenv("RATE_LIMIT_SECONDS", "1.0"))
+        default_factory=lambda: float(os.getenv("RATE_LIMIT_SECONDS", "0.35"))
     )
     FSM_TIMEOUT_SECONDS: int = field(
         default_factory=lambda: int(os.getenv("FSM_TIMEOUT_SECONDS", "600"))

@@ -168,7 +168,7 @@ def refresh_settings_and_welcome_cache(fresh_settings: dict[str, str]) -> str:
 
     try:
         from bot.api_client import api as bot_api
-        bot_api.invalidate_settings_cache()
+        bot_api.prime_settings_cache(normalized)
     except Exception:
         pass
 

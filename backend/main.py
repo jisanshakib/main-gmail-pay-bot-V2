@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 # Embedded Telegram bot state (populated when BOT_TOKEN is configured)
 _tg_bot = None
 _tg_dp = None
+_tg_update_cls = None
 _tg_polling_task: Optional[asyncio.Task] = None
 _tg_mode: str = "disabled"
 
@@ -44,7 +45,7 @@ def _resolve_webhook_url() -> str:
 
 
 async def _start_embedded_bot() -> None:
-    global _tg_bot, _tg_dp, _tg_polling_task, _tg_mode
+    global _tg_bot, _tg_dp, _tg_update_cls, _tg_polling_task, _tg_mode
 
     if os.getenv("DISABLE_EMBEDDED_BOT", "").strip().lower() in ("1", "true", "yes"):
         _tg_mode = "disabled"
@@ -59,14 +60,18 @@ async def _start_embedded_bot() -> None:
     from aiogram import Bot
     from aiogram.client.default import DefaultBotProperties
     from aiogram.enums import ParseMode
+    from aiogram.types import Update
 
     from bot.api_client import api as bot_api
     from bot.main import _build_dispatcher
+
+    _tg_update_cls = Update
 
     # Point bot HTTP client to local loopback inside the Render container unless explicitly overridden
     port = os.getenv("PORT", "8000").strip() or "8000"
     api_base = os.getenv("API_BASE_URL", "").strip() or f"http://127.0.0.1:{port}"
     bot_api._base = api_base.rstrip("/")
+    bot_api.set_embedded(True)
     await bot_api.start()
 
     # Pre-warm persistent zero-expiry /start welcome cache from DB so the very first /start is instant
@@ -211,10 +216,12 @@ async def telegram_webhook(request: Request):
         if received_secret != expected_secret:
             raise HTTPException(status_code=403, detail="Invalid webhook secret token")
 
-    from aiogram.types import Update
+    update_cls = _tg_update_cls
+    if update_cls is None:
+        from aiogram.types import Update as update_cls
 
     body = await request.json()
-    update = Update.model_validate(body, context={"bot": _tg_bot})
+    update = update_cls.model_validate(body, context={"bot": _tg_bot})
     await _tg_dp.feed_update(bot=_tg_bot, update=update)
     return {"ok": True}
 

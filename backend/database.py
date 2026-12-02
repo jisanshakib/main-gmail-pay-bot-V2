@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -25,6 +26,10 @@ logger = logging.getLogger(__name__)
 _pool_lock = threading.Lock()
 _pg_pool = None
 _schema_ready = False
+# Track last-used monotonic timestamp per pooled PG connection so recently active connections
+# skip the redundant remote `SELECT 1` ping (saves 40-100ms per Supabase request).
+_conn_last_used: dict[int, float] = {}
+_PG_PING_IDLE_SECONDS = float(os.getenv("PG_PING_IDLE_SECONDS", "25"))
 
 
 # ---------------------------------------------------------------------------
@@ -151,18 +156,23 @@ class DBConnection:
         self._cursors.clear()
 
         if self._pool is not None:
+            conn_id = id(self._conn)
             try:
                 if getattr(self._conn, "closed", 0):
+                    _conn_last_used.pop(conn_id, None)
                     self._pool.putconn(self._conn, close=True)
                 else:
                     # Roll back any uncommitted transaction before returning to pool
                     try:
                         self._conn.rollback()
                     except Exception:
+                        _conn_last_used.pop(conn_id, None)
                         self._pool.putconn(self._conn, close=True)
                         return
+                    _conn_last_used[conn_id] = time.monotonic()
                     self._pool.putconn(self._conn)
             except Exception:
+                _conn_last_used.pop(conn_id, None)
                 try:
                     self._conn.close()
                 except Exception:
@@ -198,19 +208,30 @@ def _open_connection() -> DBConnection:
 
     pool = _get_pg_pool()
     raw_conn = pool.getconn()
-    # Verify connection is alive (handles dropped idle connections on Supabase/Render)
-    try:
-        if raw_conn.closed:
-            raise psycopg2.OperationalError("Closed connection")
-        with raw_conn.cursor() as cur:
-            cur.execute("SELECT 1")
-        raw_conn.rollback()
-    except Exception:
+    conn_id = id(raw_conn)
+    now = time.monotonic()
+    last_used = _conn_last_used.get(conn_id)
+    needs_ping = bool(getattr(raw_conn, "closed", 0)) or (
+        last_used is not None and (now - last_used) >= _PG_PING_IDLE_SECONDS
+    )
+
+    # Only run remote SELECT 1 liveness check when closed or idle longer than _PG_PING_IDLE_SECONDS
+    if needs_ping:
         try:
-            pool.putconn(raw_conn, close=True)
+            if raw_conn.closed:
+                raise psycopg2.OperationalError("Closed connection")
+            with raw_conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            raw_conn.rollback()
         except Exception:
-            pass
-        raw_conn = pool.getconn()
+            _conn_last_used.pop(conn_id, None)
+            try:
+                pool.putconn(raw_conn, close=True)
+            except Exception:
+                pass
+            raw_conn = pool.getconn()
+            conn_id = id(raw_conn)
+    _conn_last_used[conn_id] = now
     return DBConnection(raw_conn, is_postgres=True, pool=pool)
 
 
@@ -342,6 +363,8 @@ POSTGRES_SCHEMA = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_submissions_status_type ON submissions (status, submission_type)",
     "CREATE INDEX IF NOT EXISTS idx_submissions_tg_status ON submissions (telegram_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_submissions_tg_submitted_at ON submissions (telegram_id, submitted_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_submissions_lower_email ON submissions (LOWER(email))",
     "CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals (status)",
     "CREATE INDEX IF NOT EXISTS idx_recovery_active_usage ON recovery_emails (is_active, usage_count)",
 ]

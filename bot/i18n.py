@@ -18,6 +18,20 @@ DEFAULT_USD_TO_BDT_RATE = 125.0
 _user_lang_cache: Dict[int, tuple[str, float]] = {}
 # Persistent remembered language for returning `/start` users (updated immediately on set_user_lang / invalidate)
 _known_user_lang: Dict[int, str] = {}
+_MAX_LANG_CACHE_SIZE = 10000
+
+
+def _prune_lang_caches(now: float) -> None:
+    if len(_user_lang_cache) >= _MAX_LANG_CACHE_SIZE:
+        expired = [k for k, (_, exp) in _user_lang_cache.items() if now >= exp]
+        for k in expired:
+            _user_lang_cache.pop(k, None)
+        if len(_user_lang_cache) >= _MAX_LANG_CACHE_SIZE:
+            for k in list(_user_lang_cache.keys())[: _MAX_LANG_CACHE_SIZE // 5]:
+                _user_lang_cache.pop(k, None)
+    if len(_known_user_lang) >= _MAX_LANG_CACHE_SIZE:
+        for k in list(_known_user_lang.keys())[: _MAX_LANG_CACHE_SIZE // 5]:
+            _known_user_lang.pop(k, None)
 
 
 def _lang_ttl() -> float:
@@ -35,7 +49,10 @@ def cache_user_lang(telegram_id: int, lang: Optional[str]) -> Optional[str]:
     norm = normalize_lang(lang)
     if norm:
         tid = int(telegram_id)
-        _user_lang_cache[tid] = (norm, time.monotonic() + _lang_ttl())
+        now = time.monotonic()
+        if tid not in _user_lang_cache and len(_user_lang_cache) >= _MAX_LANG_CACHE_SIZE:
+            _prune_lang_caches(now)
+        _user_lang_cache[tid] = (norm, now + _lang_ttl())
         _known_user_lang[tid] = norm
     return norm
 

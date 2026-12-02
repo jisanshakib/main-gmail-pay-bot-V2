@@ -30,11 +30,17 @@ from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup
 from bot.api_client import api, APIError
 from bot.config import settings
 from bot.i18n import (
+    BTN_ABOUT_BOT,
+    BTN_BALANCE,
+    BTN_CHANNEL,
     BTN_GET_TASK,
+    BTN_PROFILE,
+    BTN_SETTINGS,
     BTN_TASK_CANCEL,
     BTN_TASK_EDIT_2FA,
     BTN_TASK_FINAL_SUBMIT,
     BTN_TASK_READY_CONFIRM,
+    BTN_WITHDRAW,
     TASK_2FA_PREFIXES,
     TASK_NORMAL_PREFIXES,
     format_rate,
@@ -56,6 +62,11 @@ router = Router(name="tasks")
 
 _BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
 _BG_TASKS: set[asyncio.Task] = set()
+# Synchronous per-user in-flight submission lock (eliminates double-tap & Cancel-vs-Submit races)
+_submitting_users: set[int] = set()
+_MENU_BUTTON_TEXTS = (
+    BTN_GET_TASK | BTN_BALANCE | BTN_WITHDRAW | BTN_PROFILE | BTN_CHANNEL | BTN_ABOUT_BOT | BTN_SETTINGS
+)
 
 
 def _task_expiry_seconds() -> int:
@@ -274,12 +285,14 @@ async def _edit_task_panel(
     state: FSMContext,
     text: str,
     fallback_chat_id: Optional[int] = None,
+    *,
+    data: Optional[dict] = None,
 ) -> Optional[Message]:
     """Edit the single active task panel in place (no inline buttons).
     Safely ignores 'message is not modified' and falls back to sending only if the panel vanished."""
-    data = await state.get_data()
-    chat_id = data.get("task_chat_id") or fallback_chat_id
-    msg_id = data.get("task_message_id")
+    state_data = data if isinstance(data, dict) else await state.get_data()
+    chat_id = state_data.get("task_chat_id") or fallback_chat_id
+    msg_id = state_data.get("task_message_id")
 
     if bot is not None and chat_id and msg_id:
         try:
@@ -310,11 +323,13 @@ async def _update_bottom_keyboard(
     state: FSMContext,
     prompt_text: str,
     reply_markup: ReplyKeyboardMarkup,
+    *,
+    data: Optional[dict] = None,
 ) -> None:
     """Switch the dynamic bottom Reply Keyboard cleanly while deleting any prior transient prompt."""
-    data = await state.get_data()
-    old_prompt_id = data.get("step_prompt_msg_id")
-    chat_id = data.get("task_chat_id") or message.chat.id
+    state_data = data if isinstance(data, dict) else await state.get_data()
+    old_prompt_id = state_data.get("step_prompt_msg_id")
+    chat_id = state_data.get("task_chat_id") or message.chat.id
 
     sent = await message.answer(prompt_text, parse_mode="HTML", reply_markup=reply_markup)
     await state.update_data(step_prompt_msg_id=sent.message_id)
@@ -335,11 +350,11 @@ async def _cleanup_active_task_messages(bot: Optional[Bot], data: dict, fallback
         await asyncio.gather(*ops, return_exceptions=True)
 
 
-async def _handle_expired_task(message: Message, state: FSMContext, lang: str) -> None:
-    """Expire an inactive task (>10 minutes), clean up messages, clear state, and restore main menu."""
-    data = await state.get_data()
+async def _handle_expired_task(message: Message, state: FSMContext, lang: str, *, data: Optional[dict] = None) -> None:
+    """Expire an inactive task (>10 minutes), clear state, restore main menu immediately, and clean up messages in background."""
+    state_data = data if isinstance(data, dict) else await state.get_data()
     await state.clear()
-    await _cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id)
+    _spawn_bg(_cleanup_active_task_messages(message.bot, state_data, fallback_chat_id=message.chat.id))
     await message.answer(
         tr(
             lang,
@@ -358,10 +373,15 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = "en"
 
+    if tg_id in _submitting_users:
+        return
+
     try:
         # Clean up any abandoned prior task panel & prompt without blocking the new task
         try:
             prev_data = await state.get_data()
+            if prev_data.get("is_submitting"):
+                return
             prev_chat = prev_data.get("task_chat_id") or message.chat.id
             if message.bot is not None:
                 if prev_data.get("task_message_id"):
@@ -509,13 +529,26 @@ async def btn_get_task(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(SubmissionFSM), F.text.in_(BTN_TASK_CANCEL))
 async def msg_task_cancel(message: Message, state: FSMContext) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
+    if tg_id in _submitting_users:
+        lang = await get_user_lang(tg_id)
+        await message.answer(
+            tr(
+                lang,
+                "ℹ️ This task is already being submitted and can no longer be cancelled.",
+                "ℹ️ এই টাস্কটি ইতিমধ্যে সাবমিট করা হচ্ছে, তাই বাতিল করা যাবে না।",
+            ),
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(lang),
+        )
+        return
+
     lang_res, data_res = await asyncio.gather(
         get_user_lang(tg_id), state.get_data(), return_exceptions=True
     )
     lang = lang_res if isinstance(lang_res, str) and lang_res in ("en", "bn") else "en"
     data = data_res if isinstance(data_res, dict) else {}
 
-    if data.get("is_submitting"):
+    if data.get("is_submitting") or tg_id in _submitting_users:
         await message.answer(
             tr(
                 lang,
@@ -528,7 +561,7 @@ async def msg_task_cancel(message: Message, state: FSMContext) -> None:
         return
 
     await state.clear()
-    await _cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id)
+    _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id))
     await message.answer(
         tr(lang, "❌ Task cancelled. Returned to main menu.", "❌ কাজ বাতিল করা হয়েছে। মূল মেনুতে ফিরে যাওয়া হয়েছে।"),
         parse_mode="HTML",
@@ -554,7 +587,7 @@ async def msg_choose_submission_type(message: Message, state: FSMContext) -> Non
     data = data_res if isinstance(data_res, dict) else {}
 
     if _is_task_expired(data):
-        await _handle_expired_task(message, state, lang)
+        await _handle_expired_task(message, state, lang, data=data)
         return
 
     if text.startswith(TASK_NORMAL_PREFIXES):
@@ -572,6 +605,7 @@ async def msg_choose_submission_type(message: Message, state: FSMContext) -> Non
                 "👇 অনুগ্রহ করে নিচের মেনু থেকে <b>Normal কাজ</b>, <b>2FA কাজ</b>, অথবা <b>বাতিল</b> বেছে নিন:",
             ),
             task_type_reply_keyboard(lang, normal_str, two_fa_str),
+            data=data,
         )
         return
 
@@ -583,33 +617,29 @@ async def msg_choose_submission_type(message: Message, state: FSMContext) -> Non
     updated_data = {**data, "submission_type": sub_type, "email": email, "password": password}
     card_text = _format_clean_task_card(updated_data, lang, strike_limit=strike_limit)
 
-    # Edit the SAME task card in place (no inline buttons) + switch bottom Reply Keyboard
-    await _edit_task_panel(message.bot, state, card_text, fallback_chat_id=message.chat.id)
-
     if sub_type == "2fa":
-        await _update_bottom_keyboard(
-            message,
-            state,
-            tr(
-                lang,
-                "🔐 Send your <b>2FA Secret Key</b> now (or tap <b>❌ Cancel</b> below):",
-                "🔐 এখন আপনার <b>2FA সিক্রেট কী</b> পাঠান (অথবা নিচে <b>❌ বাতিল</b> ট্যাপ করুন):",
-            ),
-            task_2fa_key_reply_keyboard(lang),
+        prompt_text = tr(
+            lang,
+            "🔐 Send your <b>2FA Secret Key</b> now (or tap <b>❌ Cancel</b> below):",
+            "🔐 এখন আপনার <b>2FA সিক্রেট কী</b> পাঠান (অথবা নিচে <b>❌ বাতিল</b> ট্যাপ করুন):",
         )
-        await state.set_state(SubmissionFSM.waiting_2fa_key)
+        next_markup = task_2fa_key_reply_keyboard(lang)
+        next_state = SubmissionFSM.waiting_2fa_key
     else:
-        await _update_bottom_keyboard(
-            message,
-            state,
-            tr(
-                lang,
-                "👇 Once the Gmail account is ready, tap <b>✅ Confirm If Everything Is Ready</b> below:",
-                "👇 জিমেইল অ্যাকাউন্ট তৈরি শেষ হলে নিচে <b>✅ সবকিছু ঠিক থাকলে কনফার্ম করুন</b> ট্যাপ করুন:",
-            ),
-            task_ready_reply_keyboard(lang),
+        prompt_text = tr(
+            lang,
+            "👇 Once the Gmail account is ready, tap <b>✅ Confirm If Everything Is Ready</b> below:",
+            "👇 জিমেইল অ্যাকাউন্ট তৈরি শেষ হলে নিচে <b>✅ সবকিছু ঠিক থাকলে কনফার্ম করুন</b> ট্যাপ করুন:",
         )
-        await state.set_state(SubmissionFSM.reviewing_task)
+        next_markup = task_ready_reply_keyboard(lang)
+        next_state = SubmissionFSM.reviewing_task
+
+    # Run panel edit and bottom keyboard switch concurrently to halve Telegram round-trip latency
+    await asyncio.gather(
+        _edit_task_panel(message.bot, state, card_text, fallback_chat_id=message.chat.id, data=updated_data),
+        _update_bottom_keyboard(message, state, prompt_text, next_markup, data=updated_data),
+    )
+    await state.set_state(next_state)
 
 
 # ── 4. Step 2 Normal -> Step 3: "Confirm If Everything Is Ready" ─────────────
@@ -626,7 +656,7 @@ async def msg_ready_confirm(message: Message, state: FSMContext) -> None:
     data = data_res if isinstance(data_res, dict) else {}
 
     if _is_task_expired(data):
-        await _handle_expired_task(message, state, lang)
+        await _handle_expired_task(message, state, lang, data=data)
         return
 
     if text not in BTN_TASK_READY_CONFIRM:
@@ -639,10 +669,11 @@ async def msg_ready_confirm(message: Message, state: FSMContext) -> None:
                 "👇 নিচের মেনু থেকে <b>✅ সবকিছু ঠিক থাকলে কনফার্ম করুন</b> অথবা <b>❌ বাতিল</b> ট্যাপ করুন:",
             ),
             task_ready_reply_keyboard(lang),
+            data=data,
         )
         return
 
-    await _show_confirmation(message, state, lang)
+    await _show_confirmation(message, state, lang, data=data)
 
 
 # ── 5. Step 2 2FA -> Step 3: 2FA secret key input ───────────────────────────
@@ -657,35 +688,39 @@ async def fsm_2fa_key(message: Message, state: FSMContext) -> None:
     data = data_res if isinstance(data_res, dict) else {}
 
     if _is_task_expired(data):
-        await _handle_expired_task(message, state, lang)
+        await _handle_expired_task(message, state, lang, data=data)
         return
 
     key = (message.text or "").strip()
-    if not key:
+    if not key or key in _MENU_BUTTON_TEXTS:
         await _update_bottom_keyboard(
             message,
             state,
             tr(
                 lang,
-                "⚠️ 2FA secret key cannot be empty. Please send it (or tap ❌ Cancel):",
-                "⚠️ 2FA সিক্রেট কী খালি রাখা যাবে না। অনুগ্রহ করে পাঠান (অথবা ❌ বাতিল ট্যাপ করুন):",
+                "⚠️ Please send a valid <b>2FA Secret Key</b> (or tap ❌ Cancel):",
+                "⚠️ অনুগ্রহ করে সঠিক <b>2FA সিক্রেট কী</b> পাঠান (অথবা ❌ বাতিল ট্যাপ করুন):",
             ),
             task_2fa_key_reply_keyboard(lang),
+            data=data,
         )
         return
 
     await state.update_data(secret_key_2fa=key)
-    await _show_confirmation(message, state, lang)
+    await _show_confirmation(message, state, lang, data={**data, "secret_key_2fa": key})
 
 
 # ── 6. Confirmation Step: Gmail + Certainty + USD & BDT Reward + Warning ────
 
-async def _show_confirmation(message: Message, state: FSMContext, lang: str) -> None:
-    data_res, settings_res = await asyncio.gather(
-        state.get_data(), _fetch_task_settings(), return_exceptions=True
-    )
-    data = data_res if isinstance(data_res, dict) else {}
-    bot_settings = settings_res if isinstance(settings_res, dict) else {}
+async def _show_confirmation(message: Message, state: FSMContext, lang: str, *, data: Optional[dict] = None) -> None:
+    if isinstance(data, dict):
+        bot_settings = await _fetch_task_settings()
+    else:
+        data_res, settings_res = await asyncio.gather(
+            state.get_data(), _fetch_task_settings(), return_exceptions=True
+        )
+        data = data_res if isinstance(data_res, dict) else {}
+        bot_settings = settings_res if isinstance(settings_res, dict) else {}
 
     sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
     sub_type = sub_type_raw.upper()
@@ -739,16 +774,19 @@ async def _show_confirmation(message: Message, state: FSMContext, lang: str) -> 
     ])
 
     await state.update_data(reward_display=reward_display)
-    await _edit_task_panel(message.bot, state, "\n".join(lines), fallback_chat_id=message.chat.id)
-    await _update_bottom_keyboard(
-        message,
-        state,
-        tr(
-            lang,
-            "👇 Tap <b>✅ Confirm &amp; Submit</b> below to send to admin (or <b>❌ Cancel</b>):",
-            "👇 অ্যাডমিনের কাছে পাঠাতে নিচে <b>✅ নিশ্চিত ও সাবমিট করুন</b> ট্যাপ করুন (অথবা <b>❌ বাতিল</b>):",
+    await asyncio.gather(
+        _edit_task_panel(message.bot, state, "\n".join(lines), fallback_chat_id=message.chat.id, data=data),
+        _update_bottom_keyboard(
+            message,
+            state,
+            tr(
+                lang,
+                "👇 Tap <b>✅ Confirm &amp; Submit</b> below to send to admin (or <b>❌ Cancel</b>):",
+                "👇 অ্যাডমিনের কাছে পাঠাতে নিচে <b>✅ নিশ্চিত ও সাবমিট করুন</b> ট্যাপ করুন (অথবা <b>❌ বাতিল</b>):",
+            ),
+            task_final_confirm_reply_keyboard(lang, allow_edit_2fa=(sub_type_raw == "2fa")),
+            data=data,
         ),
-        task_final_confirm_reply_keyboard(lang, allow_edit_2fa=(sub_type_raw == "2fa")),
     )
     await state.set_state(SubmissionFSM.confirming)
 
@@ -760,6 +798,10 @@ async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
     text = (message.text or "").strip()
 
+    # Synchronous lock check BEFORE any await prevents double-tap race conditions
+    if text in BTN_TASK_FINAL_SUBMIT and tg_id in _submitting_users:
+        return
+
     lang_res, data_res = await asyncio.gather(
         get_user_lang(tg_id), state.get_data(), return_exceptions=True
     )
@@ -767,7 +809,7 @@ async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
     data = data_res if isinstance(data_res, dict) else {}
 
     if _is_task_expired(data):
-        await _handle_expired_task(message, state, lang)
+        await _handle_expired_task(message, state, lang, data=data)
         return
 
     sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
@@ -776,16 +818,19 @@ async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
         bot_settings = await _fetch_task_settings()
         strike_limit = _safe_strike_limit(bot_settings, 5)
         card_text = _format_clean_task_card(data, lang, strike_limit=strike_limit)
-        await _edit_task_panel(message.bot, state, card_text, fallback_chat_id=message.chat.id)
-        await _update_bottom_keyboard(
-            message,
-            state,
-            tr(
-                lang,
-                "🔐 Send the new <b>2FA Secret Key</b> now (or tap <b>❌ Cancel</b>):",
-                "🔐 এখন নতুন <b>2FA সিক্রেট কী</b> পাঠান (অথবা <b>❌ বাতিল</b> ট্যাপ করুন):",
+        await asyncio.gather(
+            _edit_task_panel(message.bot, state, card_text, fallback_chat_id=message.chat.id, data=data),
+            _update_bottom_keyboard(
+                message,
+                state,
+                tr(
+                    lang,
+                    "🔐 Send the new <b>2FA Secret Key</b> now (or tap <b>❌ Cancel</b>):",
+                    "🔐 এখন নতুন <b>2FA সিক্রেট কী</b> পাঠান (অথবা <b>❌ বাতিল</b> ট্যাপ করুন):",
+                ),
+                task_2fa_key_reply_keyboard(lang),
+                data=data,
             ),
-            task_2fa_key_reply_keyboard(lang),
         )
         await state.set_state(SubmissionFSM.waiting_2fa_key)
         return
@@ -800,101 +845,109 @@ async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
                 "👇 অনুগ্রহ করে নিচের মেনু থেকে <b>✅ নিশ্চিত ও সাবমিট করুন</b> অথবা <b>❌ বাতিল</b> ট্যাপ করুন:",
             ),
             task_final_confirm_reply_keyboard(lang, allow_edit_2fa=(sub_type_raw == "2fa")),
+            data=data,
         )
         return
 
-    if data.get("is_submitting"):
+    if tg_id in _submitting_users or data.get("is_submitting"):
         return
 
-    # Lock submission so Cancel cannot abort a submission already sent to admin
-    await state.update_data(is_submitting=True)
-
-    submitted_email = str(data.get("email") or data.get("assigned_email") or "").strip()
-    submitted_password = str(data.get("password") or data.get("assigned_password") or "").strip()
-    sub_type_label = sub_type_raw.upper()
-    reward_display = str(data.get("reward_display") or "").strip()
-    assigned_at = data.get("task_assigned_at")
-
-    await _edit_task_panel(
-        message.bot,
-        state,
-        tr(lang, "⏳ Submitting your Gmail account...", "⏳ আপনার জিমেইল অ্যাকাউন্ট সাবমিট করা হচ্ছে..."),
-        fallback_chat_id=message.chat.id,
-    )
-
+    # Lock submission synchronously + in FSM so Cancel cannot abort an in-flight submit
+    _submitting_users.add(tg_id)
     try:
-        await api.submit_account(
-            telegram_id=tg_id,
-            submission_type=sub_type_raw,
-            email=submitted_email,
-            password=submitted_password,
-            recovery_email=data.get("recovery_email"),
-            secret_key_2fa=data.get("secret_key_2fa"),
-            assigned_at=str(assigned_at) if assigned_at else None,
+        await state.update_data(is_submitting=True)
+
+        submitted_email = str(data.get("email") or data.get("assigned_email") or "").strip()
+        submitted_password = str(data.get("password") or data.get("assigned_password") or "").strip()
+        sub_type_label = sub_type_raw.upper()
+        reward_display = str(data.get("reward_display") or "").strip()
+        assigned_at = data.get("task_assigned_at")
+
+        # Update card status in background while immediately calling backend submit_account
+        _spawn_bg(
+            _edit_task_panel(
+                message.bot,
+                state,
+                tr(lang, "⏳ Submitting your Gmail account...", "⏳ আপনার জিমেইল অ্যাকাউন্ট সাবমিট করা হচ্ছে..."),
+                fallback_chat_id=message.chat.id,
+                data=data,
+            )
         )
-    except APIError as exc:
-        if exc.status == 410 or "expired" in (exc.detail or "").lower():
-            await _handle_expired_task(message, state, lang)
-            return
-        if _is_submission_rate_limit_error(exc):
+
+        try:
+            await api.submit_account(
+                telegram_id=tg_id,
+                submission_type=sub_type_raw,
+                email=submitted_email,
+                password=submitted_password,
+                recovery_email=data.get("recovery_email"),
+                secret_key_2fa=data.get("secret_key_2fa"),
+                assigned_at=str(assigned_at) if assigned_at else None,
+            )
+        except APIError as exc:
+            if exc.status == 410 or "expired" in (exc.detail or "").lower():
+                await _handle_expired_task(message, state, lang, data=data)
+                return
+            if _is_submission_rate_limit_error(exc):
+                await state.clear()
+                _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id))
+                await message.answer(
+                    _format_rate_limit_notice(exc, lang),
+                    parse_mode="HTML",
+                    reply_markup=main_menu_keyboard(lang),
+                )
+                return
             await state.clear()
-            await _cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id)
+            _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id))
             await message.answer(
-                _format_rate_limit_notice(exc, lang),
+                tr(
+                    lang,
+                    f"❌ Submission failed: {_esc(exc.detail or 'Unknown error')}",
+                    f"❌ সাবমিশন ব্যর্থ হয়েছে: {_esc(exc.detail or 'অজানা ত্রুটি')}",
+                ),
                 parse_mode="HTML",
                 reply_markup=main_menu_keyboard(lang),
             )
             return
+        except Exception as exc:
+            logger.error("submit_account failed for %s: %s", tg_id, exc)
+            await state.clear()
+            _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id))
+            await message.answer(
+                tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
+                parse_mode="HTML",
+                reply_markup=main_menu_keyboard(lang),
+            )
+            return
+
+        # 1. Clear FSM state immediately (submitted task is now locked — cannot be cancelled)
+        chat_id = data.get("task_chat_id") or message.chat.id
         await state.clear()
-        await _cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id)
-        await message.answer(
-            tr(
-                lang,
-                f"❌ Submission failed: {_esc(exc.detail or 'Unknown error')}",
-                f"❌ সাবমিশন ব্যর্থ হয়েছে: {_esc(exc.detail or 'অজানা ত্রুটি')}",
-            ),
-            parse_mode="HTML",
-            reply_markup=main_menu_keyboard(lang),
+
+        # 2. Build ONE separate standalone confirmation message naming the specific Gmail + reward
+        reward_line_en = f"💰 <b>Pending Reward:</b> <b>{reward_display}</b>\n" if reward_display else ""
+        reward_line_bn = f"💰 <b>পেন্ডিং পুরস্কার:</b> <b>{reward_display}</b>\n" if reward_display else ""
+
+        confirm_msg = tr(
+            lang,
+            "✅ <b>Submission Received!</b>\n\n"
+            f"📧 <b>Gmail:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
+            f"{reward_line_en}"
+            "📌 <b>Status:</b> Pending admin review\n\n"
+            "Your work for this Gmail account has been taken and recorded.\n"
+            "You'll be notified and credited once an admin approves it. 🎉\n\n"
+            "💡 Tap <b>📋 Get Task</b> anytime to create another Gmail right away!",
+            "✅ <b>সাবমিশন গ্রহণ করা হয়েছে!</b>\n\n"
+            f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
+            f"{reward_line_bn}"
+            "📌 <b>অবস্থা:</b> অ্যাডমিন রিভিউয়ের জন্য পেন্ডিং\n\n"
+            "এই জিমেইল অ্যাকাউন্টের জন্য আপনার কাজ সফলভাবে গ্রহণ করা হয়েছে।\n"
+            "অ্যাডমিন অনুমোদন করলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
+            "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করুন!",
         )
-        return
-    except Exception as exc:
-        logger.error("submit_account failed for %s: %s", tg_id, exc)
-        await state.clear()
-        await _cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id)
-        await message.answer(
-            tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
-            parse_mode="HTML",
-            reply_markup=main_menu_keyboard(lang),
-        )
-        return
 
-    # 1. Clear FSM state immediately (submitted task is now locked — cannot be cancelled)
-    chat_id = data.get("task_chat_id") or message.chat.id
-    await state.clear()
-
-    # 2. Build ONE separate standalone confirmation message naming the specific Gmail + reward
-    reward_line_en = f"💰 <b>Pending Reward:</b> <b>{reward_display}</b>\n" if reward_display else ""
-    reward_line_bn = f"💰 <b>পেন্ডিং পুরস্কার:</b> <b>{reward_display}</b>\n" if reward_display else ""
-
-    confirm_msg = tr(
-        lang,
-        "✅ <b>Submission Received!</b>\n\n"
-        f"📧 <b>Gmail:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
-        f"{reward_line_en}"
-        "📌 <b>Status:</b> Pending admin review\n\n"
-        "Your work for this Gmail account has been taken and recorded.\n"
-        "You'll be notified and credited once an admin approves it. 🎉\n\n"
-        "💡 Tap <b>📋 Get Task</b> anytime to create another Gmail right away!",
-        "✅ <b>সাবমিশন গ্রহণ করা হয়েছে!</b>\n\n"
-        f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
-        f"{reward_line_bn}"
-        "📌 <b>অবস্থা:</b> অ্যাডমিন রিভিউয়ের জন্য পেন্ডিং\n\n"
-        "এই জিমেইল অ্যাকাউন্টের জন্য আপনার কাজ সফলভাবে গ্রহণ করা হয়েছে।\n"
-        "অ্যাডমিন অনুমোদন করলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
-        "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করুন!",
-    )
-
-    async def _send_confirmation() -> None:
+        # Offload task card & prompt deletion so user receives confirmation with zero delay
+        _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=chat_id))
         if message.bot is not None:
             await message.bot.send_message(
                 chat_id=chat_id,
@@ -908,15 +961,8 @@ async def msg_confirm_or_edit(message: Message, state: FSMContext) -> None:
                 parse_mode="HTML",
                 reply_markup=main_menu_keyboard(lang),
             )
-
-    # Auto-delete task card & transient step prompt + send standalone confirmation restoring main menu
-    results = await asyncio.gather(
-        _send_confirmation(),
-        _cleanup_active_task_messages(message.bot, data, fallback_chat_id=chat_id),
-        return_exceptions=True,
-    )
-    if isinstance(results[0], BaseException):
-        logger.error("Failed to send standalone confirmation for %s: %s", tg_id, results[0])
+    finally:
+        _submitting_users.discard(tg_id)
 
 
 # ── 8. Cancel pressed outside active task (submitted tasks cannot be cancelled)
@@ -946,10 +992,12 @@ async def cb_cancel_legacy(callback: CallbackQuery, state: FSMContext) -> None:
     lang = await get_user_lang(tg_id)
     data = await state.get_data()
     await state.clear()
-    await _cleanup_active_task_messages(
-        callback.bot,
-        data,
-        fallback_chat_id=callback.message.chat.id if callback.message else tg_id,
+    _spawn_bg(
+        _cleanup_active_task_messages(
+            callback.bot,
+            data,
+            fallback_chat_id=callback.message.chat.id if callback.message else tg_id,
+        )
     )
     if callback.message is not None:
         await callback.message.answer(

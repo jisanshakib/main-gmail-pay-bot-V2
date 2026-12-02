@@ -107,13 +107,38 @@ async def _send_landing(message: Message, lang: str) -> None:
     await message.answer(payload.text, parse_mode="HTML", reply_markup=markup)
 
 
+async def _clear_non_submitting_state(message: Message, state: FSMContext) -> None:
+    """Clear any active non-submitting FSM state and delete abandoned task UI messages in background."""
+    try:
+        data = await state.get_data()
+        if data.get("is_submitting"):
+            return
+        chat_id = data.get("task_chat_id") or message.chat.id
+        bot = message.bot
+        if bot is not None:
+            for key in ("task_message_id", "step_prompt_msg_id"):
+                mid = data.get(key)
+                if mid:
+                    async def _del(b=bot, c=chat_id, m=mid):
+                        try:
+                            await b.delete_message(chat_id=c, message_id=m)
+                        except Exception:
+                            pass
+                    t = asyncio.create_task(_del())
+                    _bg_tasks.add(t)
+                    t.add_done_callback(_bg_tasks.discard)
+    except Exception:
+        pass
+    await state.clear()
+
+
 @router.message(StateFilter("*"), CommandStart())
 async def cmd_start(
     message: Message,
     state: FSMContext,
     registered_user: dict | None = None,
 ) -> None:
-    await state.clear()
+    await _clear_non_submitting_state(message, state)
     tg_id = message.from_user.id  # type: ignore[union-attr]
     username = message.from_user.username or ""  # type: ignore[union-attr]
     full_name = getattr(message.from_user, "full_name", "") or ""  # type: ignore[union-attr]
@@ -169,7 +194,7 @@ async def cmd_start(
 
 @router.message(StateFilter("*"), F.text.in_(BTN_BACK_TO_MENU))
 async def btn_back_to_menu(message: Message, state: FSMContext) -> None:
-    await state.clear()
+    await _clear_non_submitting_state(message, state)
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = await get_user_lang(tg_id)
     await message.answer(
@@ -271,13 +296,15 @@ async def _show_settings(message: Message) -> None:
     )
 
 
-@router.message(Command("settings"))
-async def cmd_settings(message: Message) -> None:
+@router.message(StateFilter("*"), Command("settings"))
+async def cmd_settings(message: Message, state: FSMContext) -> None:
+    await _clear_non_submitting_state(message, state)
     await _show_settings(message)
 
 
-@router.message(F.text.in_(BTN_SETTINGS))
-async def btn_settings(message: Message) -> None:
+@router.message(StateFilter("*"), F.text.in_(BTN_SETTINGS))
+async def btn_settings(message: Message, state: FSMContext) -> None:
+    await _clear_non_submitting_state(message, state)
     await _show_settings(message)
 
 
@@ -398,8 +425,9 @@ def build_about_bot_text(lang: str, s: dict | None = None) -> str:
     )
 
 
-@router.message(Command("about", "help"))
-async def cmd_help(message: Message) -> None:
+@router.message(StateFilter("*"), Command("about", "help"))
+async def cmd_help(message: Message, state: FSMContext) -> None:
+    await _clear_non_submitting_state(message, state)
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang_res, settings_res = await asyncio.gather(
         get_user_lang(tg_id),
@@ -417,13 +445,14 @@ async def cmd_help(message: Message) -> None:
     )
 
 
-@router.message(F.text.in_(BTN_ABOUT_BOT))
-async def btn_help(message: Message) -> None:
-    await cmd_help(message)
+@router.message(StateFilter("*"), F.text.in_(BTN_ABOUT_BOT))
+async def btn_help(message: Message, state: FSMContext) -> None:
+    await cmd_help(message, state)
 
 
-@router.message(F.text.in_(BTN_CHANNEL))
-async def btn_channel(message: Message) -> None:
+@router.message(StateFilter("*"), F.text.in_(BTN_CHANNEL))
+async def btn_channel(message: Message, state: FSMContext) -> None:
+    await _clear_non_submitting_state(message, state)
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang_res, settings_res = await asyncio.gather(
         get_user_lang(tg_id),
@@ -432,14 +461,27 @@ async def btn_channel(message: Message) -> None:
     )
     lang = lang_res if isinstance(lang_res, str) else "en"
     s = settings_res if isinstance(settings_res, dict) else {}
-    link = s.get("news_channel") or s.get("channel_link", "")
+    link = str(s.get("news_channel") or s.get("channel_link") or "").strip()
 
     if link:
+        safe_display = html.escape(link)
+        if link.startswith(("http://", "https://")):
+            safe_href = html.escape(link, quote=True)
+            rendered = f'<a href="{safe_href}">{safe_display}</a>'
+        elif link.startswith("@"):
+            safe_href = html.escape(f"https://t.me/{link.lstrip('@')}", quote=True)
+            rendered = f'<a href="{safe_href}">{safe_display}</a>'
+        elif link.startswith("t.me/"):
+            safe_href = html.escape(f"https://{link}", quote=True)
+            rendered = f'<a href="{safe_href}">{safe_display}</a>'
+        else:
+            rendered = safe_display
+
         await message.answer(
             tr(
                 lang,
-                f"📢 <b>Join our channel:</b>\n<a href=\"{link}\">{link}</a>",
-                f"📢 <b>আমাদের চ্যানেলে যোগ দিন:</b>\n<a href=\"{link}\">{link}</a>",
+                f"📢 <b>Join our channel:</b>\n{rendered}",
+                f"📢 <b>আমাদের চ্যানেলে যোগ দিন:</b>\n{rendered}",
             ),
             parse_mode="HTML",
             reply_markup=back_to_menu_reply_keyboard(lang),

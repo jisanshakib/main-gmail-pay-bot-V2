@@ -4,7 +4,9 @@ Uses bottom Reply Keyboards (ReplyKeyboardMarkup) across every step instead of i
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
+import math
 
 from aiogram import Router, F
 from aiogram.filters import StateFilter
@@ -14,6 +16,12 @@ from aiogram.types import Message
 
 from bot.api_client import api, APIError
 from bot.i18n import (
+    BTN_ABOUT_BOT,
+    BTN_BALANCE,
+    BTN_CHANNEL,
+    BTN_GET_TASK,
+    BTN_PROFILE,
+    BTN_SETTINGS,
     BTN_TASK_CANCEL,
     BTN_WD_CONFIRM,
     BTN_WD_EDIT,
@@ -36,6 +44,12 @@ from bot.keyboards import (
 
 logger = logging.getLogger(__name__)
 router = Router(name="withdrawals")
+
+# Synchronous in-flight guard preventing double-tap duplicate withdrawal requests
+_submitting_withdrawals: set[int] = set()
+_MENU_BUTTON_TEXTS = (
+    BTN_GET_TASK | BTN_BALANCE | BTN_WITHDRAW | BTN_PROFILE | BTN_CHANNEL | BTN_ABOUT_BOT | BTN_SETTINGS
+)
 
 _METHOD_LABELS = {
     "binance_pay": "💳 Binance Pay",
@@ -75,9 +89,15 @@ async def msg_wd_cancel(message: Message, state: FSMContext) -> None:
 
 # ── Entry point ─────────────────────────────────────────────────────────────
 
-@router.message(F.text.in_(BTN_WITHDRAW))
+@router.message(StateFilter("*"), F.text.in_(BTN_WITHDRAW))
 async def btn_withdraw(message: Message, state: FSMContext) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
+    try:
+        prev = await state.get_data()
+        if not prev.get("is_submitting"):
+            await state.clear()
+    except Exception:
+        pass
 
     # Parallelize independent reads (short-TTL lang/settings + always-live balance)
     lang_res, bal_res, settings_res = await asyncio.gather(
@@ -214,7 +234,7 @@ async def fsm_wd_method(message: Message, state: FSMContext) -> None:
 async def fsm_address(message: Message, state: FSMContext) -> None:
     lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
     addr = message.text.strip() if message.text else ""
-    if not addr:
+    if not addr or addr in _MENU_BUTTON_TEXTS:
         await message.answer(
             tr(lang, "⚠️ Please enter a valid address or number:", "⚠️ অনুগ্রহ করে সঠিক ঠিকানা বা নম্বর দিন:"),
             reply_markup=withdrawal_cancel_reply_keyboard(lang),
@@ -251,9 +271,10 @@ async def fsm_amount(message: Message, state: FSMContext) -> None:
     lang = await get_user_lang(message.from_user.id)  # type: ignore[union-attr]
     raw = (message.text or "").strip().replace("$", "").replace(",", "")
     try:
-        amount = float(raw)
-        assert amount > 0
-    except (ValueError, AssertionError):
+        amount = round(float(raw), 2)
+    except ValueError:
+        amount = 0.0
+    if not math.isfinite(amount) or amount <= 0:
         await message.answer(
             tr(lang, "⚠️ Enter a valid positive USD amount (e.g., 5.00):", "⚠️ সঠিক ধনাত্মক USD পরিমাণ লিখুন (যেমন: 5.00):"),
             reply_markup=withdrawal_cancel_reply_keyboard(lang),
@@ -314,12 +335,13 @@ async def _show_wd_confirmation(message: Message, state: FSMContext, lang: str) 
 
     rate_str = format_rate(rate)
     bdt_str = format_bdt(amount, rate)
+    safe_addr = html.escape(str(data.get("wallet_or_number") or ""))
 
     text = tr(
         lang,
         "📤 <b>Withdrawal Summary</b>\n\n"
         f"📌 <b>Method:</b> {method_label}\n"
-        f"📍 <b>Address:</b> <code>{data['wallet_or_number']}</code>\n"
+        f"📍 <b>Address:</b> <code>{safe_addr}</code>\n"
         f"💵 <b>Amount (USD):</b> <b>${amount:,.2f}</b>\n"
         f"💱 <b>Rate:</b> <b>{rate_str}/$</b>\n"
         f"🇧🇩 <b>Equivalent (BDT):</b> <b>{bdt_str}</b>\n\n"
@@ -327,7 +349,7 @@ async def _show_wd_confirmation(message: Message, state: FSMContext, lang: str) 
         "Please confirm or edit from the bottom menu:",
         "📤 <b>উত্তোলনের সারসংক্ষেপ</b>\n\n"
         f"📌 <b>মাধ্যম:</b> {method_label}\n"
-        f"📍 <b>ঠিকানা/নম্বর:</b> <code>{data['wallet_or_number']}</code>\n"
+        f"📍 <b>ঠিকানা/নম্বর:</b> <code>{safe_addr}</code>\n"
         f"💵 <b>পরিমাণ (USD):</b> <b>${amount:,.2f}</b>\n"
         f"💱 <b>রেট:</b> <b>{rate_str}/$</b>\n"
         f"🇧🇩 <b>সমপরিমাণ (BDT):</b> <b>{bdt_str}</b>\n\n"
@@ -383,49 +405,56 @@ async def fsm_wd_confirm_or_edit(message: Message, state: FSMContext) -> None:
         )
         return
 
+    if tg_id in _submitting_withdrawals:
+        return
+    _submitting_withdrawals.add(tg_id)
     try:
-        await api.request_withdrawal(
-            telegram_id=tg_id,
-            method=data["method"],
-            wallet_or_number=data["wallet_or_number"],
-            amount=data["amount"],
-        )
-    except APIError as exc:
+        try:
+            await api.request_withdrawal(
+                telegram_id=tg_id,
+                method=data["method"],
+                wallet_or_number=data["wallet_or_number"],
+                amount=data["amount"],
+            )
+        except APIError as exc:
+            await state.clear()
+            safe_err = html.escape(exc.detail) if exc.detail else ""
+            await message.answer(
+                tr(
+                    lang,
+                    f"❌ Withdrawal failed: {safe_err or 'Unknown error'}",
+                    f"❌ উত্তোলন ব্যর্থ হয়েছে: {safe_err or 'অজানা ত্রুটি'}",
+                ),
+                parse_mode="HTML",
+                reply_markup=main_menu_keyboard(lang),
+            )
+            return
+        except Exception:
+            await state.clear()
+            await message.answer(
+                tr(lang, "❌ Connection error. Try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
+                reply_markup=main_menu_keyboard(lang),
+            )
+            return
+
+        amount = _parse_float(data.get("amount"), 0.0)
+        rate = _parse_float(data.get("usd_to_bdt_rate"), 125.0)
+        bdt_str = format_bdt(amount, rate)
+        rate_str = format_rate(rate)
+
         await state.clear()
         await message.answer(
             tr(
                 lang,
-                f"❌ Withdrawal failed: {exc.detail or 'Unknown error'}",
-                f"❌ উত্তোলন ব্যর্থ হয়েছে: {exc.detail or 'অজানা ত্রুটি'}",
+                "✅ <b>Withdrawal request submitted!</b>\n\n"
+                f"💵 Amount: <b>${amount:,.2f}</b> ({bdt_str} @ {rate_str}/$)\n"
+                "Your request is being processed. ⏳",
+                "✅ <b>উত্তোলনের অনুরোধ জমা হয়েছে!</b>\n\n"
+                f"💵 পরিমাণ: <b>${amount:,.2f}</b> ({bdt_str} @ {rate_str}/$)\n"
+                "আপনার অনুরোধটি প্রক্রিয়াধীন আছে। ⏳",
             ),
             parse_mode="HTML",
             reply_markup=main_menu_keyboard(lang),
         )
-        return
-    except Exception:
-        await state.clear()
-        await message.answer(
-            tr(lang, "❌ Connection error. Try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
-            reply_markup=main_menu_keyboard(lang),
-        )
-        return
-
-    amount = _parse_float(data.get("amount"), 0.0)
-    rate = _parse_float(data.get("usd_to_bdt_rate"), 125.0)
-    bdt_str = format_bdt(amount, rate)
-    rate_str = format_rate(rate)
-
-    await state.clear()
-    await message.answer(
-        tr(
-            lang,
-            "✅ <b>Withdrawal request submitted!</b>\n\n"
-            f"💵 Amount: <b>${amount:,.2f}</b> ({bdt_str} @ {rate_str}/$)\n"
-            "Your request is being processed. ⏳",
-            "✅ <b>উত্তোলনের অনুরোধ জমা হয়েছে!</b>\n\n"
-            f"💵 পরিমাণ: <b>${amount:,.2f}</b> ({bdt_str} @ {rate_str}/$)\n"
-            "আপনার অনুরোধটি প্রক্রিয়াধীন আছে। ⏳",
-        ),
-        parse_mode="HTML",
-        reply_markup=main_menu_keyboard(lang),
-    )
+    finally:
+        _submitting_withdrawals.discard(tg_id)

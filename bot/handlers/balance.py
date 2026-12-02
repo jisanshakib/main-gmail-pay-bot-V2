@@ -8,6 +8,8 @@ import logging
 from datetime import datetime
 
 from aiogram import Router, F
+from aiogram.filters import StateFilter
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 from bot.api_client import api, APIError
@@ -89,9 +91,15 @@ def _format_last_7_days_section(submissions: list[dict], lang: str, max_chars: i
     return "\n".join(lines)
 
 
-@router.message(F.text.in_(BTN_BALANCE))
-async def btn_balance(message: Message) -> None:
+@router.message(StateFilter("*"), F.text.in_(BTN_BALANCE))
+async def btn_balance(message: Message, state: FSMContext) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
+    try:
+        prev = await state.get_data()
+        if not prev.get("is_submitting"):
+            await state.clear()
+    except Exception:
+        pass
 
     # Parallelize independent reads (short-TTL lang & settings + always-live balance)
     lang_res, bal_res, settings_res = await asyncio.gather(
@@ -104,7 +112,7 @@ async def btn_balance(message: Message) -> None:
 
     if isinstance(bal_res, APIError):
         await message.answer(
-            f"⚠️ {bal_res.detail or tr(lang, 'Could not fetch balance.', 'ব্যালেন্স লোড করা যায়নি।')}"
+            f"⚠️ {html.escape(bal_res.detail) if bal_res.detail else tr(lang, 'Could not fetch balance.', 'ব্যালেন্স লোড করা যায়নি।')}"
         )
         return
     if isinstance(bal_res, BaseException) or not isinstance(bal_res, dict):
@@ -138,23 +146,42 @@ async def btn_balance(message: Message) -> None:
     await message.answer(text, parse_mode="HTML", reply_markup=balance_reply_keyboard(lang))
 
 
-@router.message(F.text.in_(BTN_PROFILE))
-async def btn_profile(message: Message) -> None:
+@router.message(StateFilter("*"), F.text.in_(BTN_PROFILE))
+async def btn_profile(
+    message: Message,
+    state: FSMContext,
+    fresh_user_info: dict | None = None,
+) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
+    try:
+        prev = await state.get_data()
+        if not prev.get("is_submitting"):
+            await state.clear()
+    except Exception:
+        pass
 
-    # Parallelize all 4 independent async reads (short-TTL lang/settings + always-live profile & 7-day history)
-    lang_res, info_res, settings_res, subs_res = await asyncio.gather(
-        get_user_lang(tg_id),
-        api.get_user_info(tg_id),
-        api.get_settings(),
-        api.get_user_submissions(tg_id, days=7),
-        return_exceptions=True,
-    )
+    # Parallelize independent async reads; reuse same-update fresh_user_info if middleware just fetched it
+    if isinstance(fresh_user_info, dict):
+        lang_res, settings_res, subs_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_settings(),
+            api.get_user_submissions(tg_id, days=7),
+            return_exceptions=True,
+        )
+        info_res: object = fresh_user_info
+    else:
+        lang_res, info_res, settings_res, subs_res = await asyncio.gather(
+            get_user_lang(tg_id),
+            api.get_user_info(tg_id),
+            api.get_settings(),
+            api.get_user_submissions(tg_id, days=7),
+            return_exceptions=True,
+        )
     lang = lang_res if isinstance(lang_res, str) else "en"
 
     if isinstance(info_res, APIError):
         await message.answer(
-            f"⚠️ {info_res.detail or tr(lang, 'Could not fetch profile.', 'প্রোফাইল লোড করা যায়নি।')}"
+            f"⚠️ {html.escape(info_res.detail) if info_res.detail else tr(lang, 'Could not fetch profile.', 'প্রোফাইল লোড করা যায়নি।')}"
         )
         return
     if isinstance(info_res, BaseException) or not isinstance(info_res, dict):

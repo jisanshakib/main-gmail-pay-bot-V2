@@ -29,30 +29,79 @@ class APIClient:
 
     def __init__(self) -> None:
         self._base = settings.API_BASE_URL.rstrip("/")
-        self._timeout = aiohttp.ClientTimeout(total=settings.API_TIMEOUT)
+        self._timeout = aiohttp.ClientTimeout(
+            total=settings.API_TIMEOUT,
+            connect=5.0,
+            sock_connect=5.0,
+            sock_read=settings.API_TIMEOUT,
+        )
         self._retries = settings.API_RETRIES
         self._session: Optional[aiohttp.ClientSession] = None
+        self._session_lock: Optional[asyncio.Lock] = None
+        self._session_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Embedded mode flag (set True when running inside backend.main:app on Render)
+        self.is_embedded: bool = False
         # Short-TTL cache for slow-changing bot_settings (rates, strike_limit, channel/help, min_withdrawal, bot_stopped)
         # Tuple: (settings_dict, fetched_at_monotonic, expires_at_monotonic)
         self._settings_cache: Optional[tuple[dict, float, float]] = None
         self._settings_lock: Optional[asyncio.Lock] = None
+        self._settings_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def set_embedded(self, embedded: bool = True) -> None:
+        """Mark whether the bot runs inside the FastAPI process (instant 0ms cache push invalidation)."""
+        self.is_embedded = bool(embedded)
+
+    def prime_settings_cache(self, data: dict) -> None:
+        """Directly populate bot_settings cache in memory (used by embedded backend on startup/admin save)."""
+        if not isinstance(data, dict):
+            return
+        ttl = max(1, int(getattr(settings, "SETTINGS_CACHE_TTL", 45)))
+        now = time.monotonic()
+        self._settings_cache = (dict(data), now, now + ttl)
 
     def invalidate_settings_cache(self) -> None:
         """Immediately drop cached bot_settings (called on admin settings updates)."""
         self._settings_cache = None
 
+    def _get_session_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._session_lock is None or self._session_lock_loop is not loop:
+            self._session_lock = asyncio.Lock()
+            self._session_lock_loop = loop
+        return self._session_lock
+
+    def _get_settings_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._settings_lock is None or self._settings_lock_loop is not loop:
+            self._settings_lock = asyncio.Lock()
+            self._settings_lock_loop = loop
+        return self._settings_lock
+
     # -- lifecycle ------------------------------------------------------------
 
     async def start(self) -> None:
-        self._settings_lock = asyncio.Lock()
-        connector = aiohttp.TCPConnector(limit=64, ttl_dns_cache=300, keepalive_timeout=60)
-        self._session = aiohttp.ClientSession(timeout=self._timeout, connector=connector)
+        async with self._get_session_lock():
+            if self._session is not None and not self._session.closed:
+                return
+            connector = aiohttp.TCPConnector(
+                limit=64,
+                limit_per_host=64,
+                ttl_dns_cache=300,
+                keepalive_timeout=60,
+                enable_cleanup_closed=True,
+                force_close=False,
+            )
+            self._session = aiohttp.ClientSession(timeout=self._timeout, connector=connector)
 
     async def close(self) -> None:
-        if self._session:
-            await self._session.close()
+        if self._session is not None:
+            if not self._session.closed:
+                await self._session.close()
             self._session = None
         self._settings_lock = None
+        self._settings_lock_loop = None
+        self._session_lock = None
+        self._session_lock_loop = None
 
     # -- internal helpers -----------------------------------------------------
 
@@ -64,15 +113,18 @@ class APIClient:
         json: Any = None,
         params: Any = None,
         return_headers: bool = False,
+        idempotent: Optional[bool] = None,
     ) -> Any:
-        """Execute an HTTP request with automatic retry on transient errors."""
-        if not self._session:
+        """Execute an HTTP request over the pooled session with safe retries for idempotent calls only."""
+        if self._session is None or self._session.closed:
             await self.start()
 
         url = f"{self._base}{path}"
+        can_retry = (method.upper() == "GET") if idempotent is None else bool(idempotent)
+        max_attempts = (self._retries + 1) if can_retry else 1
         last_exc: Optional[Exception] = None
 
-        for attempt in range(1, self._retries + 2):  # +1 for the initial try
+        for attempt in range(1, max_attempts + 1):
             try:
                 async with self._session.request(  # type: ignore[union-attr]
                     method, url, json=json, params=params
@@ -93,8 +145,8 @@ class APIClient:
                     return body
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_exc = exc
-                if attempt <= self._retries:
-                    await asyncio.sleep(0.5 * attempt)
+                if attempt < max_attempts:
+                    await asyncio.sleep(0.2 * attempt)
                     logger.warning("Retry %d for %s %s: %s", attempt, method, path, exc)
 
         raise last_exc  # type: ignore[misc]
@@ -113,12 +165,13 @@ class APIClient:
             "POST",
             "/api/bot/register-user",
             json=payload,
+            idempotent=True,
         )
 
     async def get_settings(self, force_refresh: bool = False, max_age: Optional[float] = None) -> dict:
         """Fetch bot_settings with short-TTL caching (default 45s) & lock deduplication.
         Never caches live balances, live strikes, or recent submissions.
-        Optional *max_age* (seconds) enforces a tighter staleness bound (e.g. for bot_stopped checks)."""
+        Optional *max_age* (seconds) enforces a tighter staleness bound (e.g. for standalone bot_stopped checks)."""
         now = time.monotonic()
         cached = self._settings_cache
         if not force_refresh and cached is not None:
@@ -127,10 +180,7 @@ class APIClient:
             if now < expires_at and age_ok:
                 return dict(data_c)
 
-        if self._settings_lock is None:
-            self._settings_lock = asyncio.Lock()
-
-        async with self._settings_lock:
+        async with self._get_settings_lock():
             now = time.monotonic()
             cached = self._settings_cache
             if not force_refresh and cached is not None:
@@ -186,6 +236,7 @@ class APIClient:
             "POST",
             f"/api/bot/user-language/{telegram_id}",
             json={"language": language},
+            idempotent=True,
         )
 
     async def get_balance(self, telegram_id: int) -> dict:
