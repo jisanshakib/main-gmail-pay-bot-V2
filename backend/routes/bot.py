@@ -889,3 +889,43 @@ def get_user_recent_submissions(
     items = [item[2] for item in recent]
     set_cached_user_submissions(telegram_id, int(days), items)
     return [UserSubmissionHistoryItem(**item) for item in items]
+
+
+@router.get("/user-withdrawals/{telegram_id}")
+def get_user_recent_withdrawals(
+    telegram_id: int,
+    days: int = Query(default=7, ge=1, le=90),
+    db=Depends(get_core_db),
+):
+    """Return a user's withdrawal requests from the last *days* (>= now - days)."""
+    ensure_gmail_schema(db)
+    rows = db.execute(
+        "SELECT id, method, wallet_or_number, amount, status, requested_at "
+        "FROM withdrawals "
+        "WHERE telegram_id = ? "
+        "ORDER BY COALESCE(requested_at, '') DESC, id DESC",
+        [telegram_id],
+    ).fetchall() or []
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
+    recent: list[tuple[datetime, int, dict]] = []
+    for r in rows:
+        dt = _parse_utc_timestamp(r[5])
+        if dt is None or dt < cutoff:
+            continue
+        wid = int(r[0] or 0)
+        recent.append((
+            dt,
+            wid,
+            {
+                "id": wid,
+                "method": str(r[1] or "").strip(),
+                "wallet_or_number": str(r[2] or "").strip(),
+                "amount": _safe_float(r[3], 0.0),
+                "status": str(r[4] or "pending").strip().lower(),
+                "requested_at": None if r[5] is None else str(r[5]),
+            },
+        ))
+
+    recent.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in recent]

@@ -5,6 +5,7 @@ Protected by JWT authentication. Admins and Owners have unified operational righ
 
 import csv
 import io
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -33,6 +34,7 @@ from ..models import (
     MessageResponse,
     RecoveryEmailAppPasswordUpdate,
     RecoveryEmailBulkUpload,
+    RecoveryEmailHealthResponse,
     RecoveryEmailResponse,
     RecoveryEmailToggle,
     SubmissionAction,
@@ -812,6 +814,60 @@ def update_recovery_app_password(
         [email_id],
     ).fetchone()
     return _recovery_row_to_response(updated)
+
+
+@router.post("/recovery-emails/{email_id}/health-check", response_model=RecoveryEmailHealthResponse)
+def check_recovery_email_health(
+    email_id: int,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+    *,
+    imap_factory=None,
+):
+    """Test live IMAP connectivity (imap.gmail.com:993) for an existing recovery email using its stored App Password.
+    Never exposes plaintext App Password in responses."""
+    ensure_gmail_schema(db)
+    row = db.execute(
+        "SELECT id, email, app_password FROM recovery_emails WHERE id = ?",
+        [email_id],
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Recovery email not found")
+
+    rec_id = _safe_int(row[0])
+    rec_email = _safe_str(row[1]).strip().lower()
+    raw_pw = _safe_opt_str(row[2])
+    masked = mask_app_password(raw_pw)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if not masked:
+        return RecoveryEmailHealthResponse(
+            id=rec_id,
+            email=rec_email,
+            healthy=False,
+            status="issue",
+            detail="No 16-digit Gmail App Password is saved for this recovery email. Click '🔑 Key' to configure and verify it.",
+            has_app_password=False,
+            app_password_masked=None,
+            latency_ms=0,
+            checked_at=now_iso,
+        )
+
+    t0 = time.perf_counter()
+    ok, reason = verify_imap_credentials(rec_email, raw_pw or "", imap_factory=imap_factory)
+    elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+
+    return RecoveryEmailHealthResponse(
+        id=rec_id,
+        email=rec_email,
+        healthy=bool(ok),
+        status="healthy" if ok else "issue",
+        detail=reason,
+        has_app_password=True,
+        app_password_masked=masked,
+        latency_ms=elapsed_ms,
+        checked_at=now_iso,
+    )
 
 
 @router.delete("/recovery-emails/{email_id}", response_model=MessageResponse)

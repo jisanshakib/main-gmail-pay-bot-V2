@@ -30,7 +30,7 @@ from .models import (
     UserRegister,
     WithdrawalRequest,
 )
-from .routes import bot as bot_routes
+from .routes import admin as admin_routes, bot as bot_routes
 
 
 class _DummyResponse:
@@ -146,6 +146,10 @@ def direct_get_user_submissions(telegram_id: int, days: int = 7) -> list[dict]:
     return _to_dict(_run_with_db(lambda db: bot_routes.get_user_recent_submissions(telegram_id, days=days, gmail=db)))
 
 
+def direct_get_user_withdrawals(telegram_id: int, days: int = 7) -> list[dict]:
+    return _to_dict(_run_with_db(lambda db: bot_routes.get_user_recent_withdrawals(telegram_id, days=days, db=db)))
+
+
 def direct_get_balance(telegram_id: int) -> dict:
     return _to_dict(_run_with_db(lambda db: bot_routes.get_balance(telegram_id, db=db)))
 
@@ -226,3 +230,17 @@ def direct_request_withdrawal(
         amount=amount,
     )
     return _to_dict(_run_with_db(lambda db: bot_routes.withdraw_request(body, db=db)))
+
+
+def direct_check_recovery_email_health(email_id: int, *, imap_factory=None) -> dict:
+    """In-process direct health check for a stored recovery email (never exposes plaintext App Password)."""
+    return _to_dict(
+        _run_with_db(
+            lambda db: admin_routes.check_recovery_email_health(
+                email_id,
+                admin={"sub": "direct", "role": "owner"},
+                db=db,
+                imap_factory=imap_factory,
+            )
+        )
+    )

@@ -84,6 +84,36 @@ def profile_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
 
 
 @lru_cache(maxsize=4)
+def profile_inline_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Inline button below Profile message to open Last 7 Days History."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=tr(lang, "📜 History (Last 7 Days)", "📜 হিস্ট্রি (Last 7 Days)"),
+                    callback_data="profile:history_7d",
+                )
+            ]
+        ]
+    )
+
+
+@lru_cache(maxsize=4)
+def profile_history_inline_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
+    """Inline button below Last 7 Days History message to return cleanly to Profile."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=tr(lang, "🔙 Back to Profile", "🔙 প্রোফাইল"),
+                    callback_data="profile:back",
+                )
+            ]
+        ]
+    )
+
+
+@lru_cache(maxsize=4)
 def help_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
     """Bottom Reply Keyboard shown on About Bot view (Get Task, Settings, Back to Menu)."""
     labels = MENU_LABELS["bn"] if lang == "bn" else MENU_LABELS["en"]

@@ -290,6 +290,18 @@ class APIClient:
         )
         return res if isinstance(res, list) else []
 
+    async def get_user_withdrawals(self, telegram_id: int, days: int = 7) -> list[dict]:
+        """Get a user's withdrawal history from the last *days* (default 7 days)."""
+        if self._direct_dispatch and self._bridge is not None:
+            res = await asyncio.to_thread(self._bridge.direct_get_user_withdrawals, telegram_id, days)
+            return res if isinstance(res, list) else []
+        res = await self._request(
+            "GET",
+            f"/api/bot/user-withdrawals/{telegram_id}",
+            params={"days": days},
+        )
+        return res if isinstance(res, list) else []
+
     async def get_user_language(self, telegram_id: int) -> dict:
         """Get a user's saved language preference ('en', 'bn', or None)."""
         if self._direct_dispatch and self._bridge is not None:

@@ -206,6 +206,18 @@ class RecoveryEmailResponse(BaseModel):
     is_assigned: bool = False
 
 
+class RecoveryEmailHealthResponse(BaseModel):
+    id: int
+    email: str
+    healthy: bool
+    status: str  # "healthy" | "issue"
+    detail: str
+    has_app_password: bool = False
+    app_password_masked: Optional[str] = None
+    latency_ms: Optional[int] = None
+    checked_at: str
+
+
 # ── Legacy Gmail Pool ────────────────────────────────────────────
 
 class GmailPoolEntry(BaseModel):
