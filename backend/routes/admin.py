@@ -5,6 +5,7 @@ Protected by JWT authentication. Admins and Owners have unified operational righ
 
 import csv
 import io
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -21,7 +22,7 @@ from ..cache import (
     set_cached_settings,
 )
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
-from ..imap_verifier import mask_app_password, validate_app_password
+from ..imap_verifier import mask_app_password, validate_app_password, verify_imap_credentials
 from ..models import (
     AdminLogin,
     BotSettingsBulkUpdate,
@@ -181,7 +182,7 @@ def list_submissions(
     sub_type = (type or "").strip().lower()
     sub_status = (status or "").strip().lower()
 
-    where_clauses = ["1=1"]
+    where_clauses = ["(LOWER(COALESCE(s.status, 'pending')) != 'pending' OR COALESCE(s.recovery_verified, 0) = 1)"]
     params: list = []
     if sub_type and sub_type != "all":
         where_clauses.append("LOWER(COALESCE(s.submission_type, 'normal')) = ?")
@@ -645,24 +646,69 @@ def upload_recovery_emails(
     bulk: RecoveryEmailBulkUpload,
     admin: dict = Depends(get_current_admin),
     db=Depends(get_gmail_db),
+    *,
+    imap_factory=None,
 ):
-    """Add or bulk-upload persistent recovery Gmail addresses with optional 16-digit App Passwords."""
+    """Add or bulk-upload persistent recovery Gmail addresses.
+    Strictly requires a valid 16-digit Gmail App Password AND live IMAP capability check
+    before any recovery email can be saved into active verification rotation."""
     ensure_gmail_schema(db)
-    now = datetime.now(timezone.utc).isoformat()
-    added = 0
-    skipped = 0
+    if not bulk.entries:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one recovery Gmail address with its 16-digit App Password is required.",
+        )
+
+    # Validate format for EVERY entry first, then live-verify IMAP (concurrently for bulk uploads)
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for entry in bulk.entries:
         email = (entry.email or "").strip().lower()
         if not email or "@" not in email:
-            skipped += 1
+            raise HTTPException(status_code=400, detail=f"Invalid recovery email address: '{entry.email}'")
+        if email in seen:
             continue
-        clean_pw: Optional[str] = None
-        if entry.app_password is not None and str(entry.app_password).strip() != "":
-            try:
-                clean_pw = validate_app_password(entry.app_password) or None
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"{email}: {exc}")
+        seen.add(email)
 
+        raw_pw = (entry.app_password or "").strip() if entry.app_password is not None else ""
+        if not raw_pw:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{email}: 16-digit Gmail App Password is required. "
+                    "Enable 2-Step Verification on this Gmail and generate an App Password before adding it."
+                ),
+            )
+        try:
+            clean_pw = validate_app_password(raw_pw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"{email}: {exc}")
+        candidates.append((email, clean_pw))
+
+    def _check_one(pair: tuple[str, str]) -> tuple[str, str, bool, str]:
+        em, pw = pair
+        ok, reason = verify_imap_credentials(em, pw, imap_factory=imap_factory)
+        return em, pw, ok, reason
+
+    if len(candidates) == 1:
+        checked = [_check_one(candidates[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+            checked = list(pool.map(_check_one, candidates))
+
+    verified_entries: list[tuple[str, str]] = []
+    for email, clean_pw, ok, reason in checked:
+        if not ok:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{email}: IMAP verification failed — {reason}",
+            )
+        verified_entries.append((email, clean_pw))
+
+    now = datetime.now(timezone.utc).isoformat()
+    added = 0
+    updated_count = 0
+    for email, clean_pw in verified_entries:
         cur = db.execute(
             "INSERT INTO recovery_emails (email, app_password, is_active, usage_count, created_at) "
             "VALUES (?, ?, 1, 0, ?) ON CONFLICT (email) DO NOTHING",
@@ -671,17 +717,15 @@ def upload_recovery_emails(
         if getattr(cur, "rowcount", 0) and cur.rowcount > 0:
             added += 1
         else:
-            # Re-activate if it already existed and was paused (and update app_password if provided)
-            if clean_pw is not None:
-                db.execute(
-                    "UPDATE recovery_emails SET is_active = 1, app_password = ? WHERE LOWER(email) = ?",
-                    [clean_pw, email],
-                )
-            else:
-                db.execute("UPDATE recovery_emails SET is_active = 1 WHERE LOWER(email) = ?", [email])
-            skipped += 1
+            db.execute(
+                "UPDATE recovery_emails SET is_active = 1, app_password = ? WHERE LOWER(email) = ?",
+                [clean_pw, email],
+            )
+            updated_count += 1
     db.commit()
-    return MessageResponse(message=f"Added {added} recovery email(s), skipped {skipped} duplicate/invalid")
+    return MessageResponse(
+        message=f"Verified & saved {added} new recovery email(s) ({updated_count} existing updated)"
+    )
 
 
 @router.patch("/recovery-emails/{email_id}", response_model=RecoveryEmailResponse)
@@ -691,11 +735,26 @@ def toggle_recovery_email(
     admin: dict = Depends(get_current_admin),
     db=Depends(get_gmail_db),
 ):
-    """Enable or pause a persistent recovery email without deleting it."""
+    """Enable or pause a persistent recovery email without deleting it.
+    Blocks activating any recovery email that lacks a configured 16-digit Gmail App Password."""
     ensure_gmail_schema(db)
-    row = db.execute("SELECT id FROM recovery_emails WHERE id = ?", [email_id]).fetchone()
+    row = db.execute(
+        "SELECT id, email, app_password FROM recovery_emails WHERE id = ?",
+        [email_id],
+    ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Recovery email not found")
+
+    if body.is_active:
+        existing_pw = _safe_str(row[2]).strip()
+        if not existing_pw:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{row[1]}: Cannot activate without a verified 16-digit Gmail App Password. "
+                    "Set and verify the App Password first."
+                ),
+            )
 
     db.execute("UPDATE recovery_emails SET is_active = ? WHERE id = ?", [1 if body.is_active else 0, email_id])
     db.commit()
@@ -713,22 +772,39 @@ def update_recovery_app_password(
     body: RecoveryEmailAppPasswordUpdate,
     admin: dict = Depends(get_current_admin),
     db=Depends(get_gmail_db),
+    *,
+    imap_factory=None,
 ):
-    """Save, update, or clear a recovery email's 16-digit Gmail App Password (returns masked value only)."""
+    """Verify via live IMAP and save a recovery email's 16-digit Gmail App Password (returns masked value only).
+    Clearing the App Password automatically pauses the recovery email so unready accounts never rotate."""
     ensure_gmail_schema(db)
-    row = db.execute("SELECT id FROM recovery_emails WHERE id = ?", [email_id]).fetchone()
+    row = db.execute("SELECT id, email FROM recovery_emails WHERE id = ?", [email_id]).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Recovery email not found")
 
+    rec_email = _safe_str(row[1]).strip().lower()
     try:
         clean_pw = validate_app_password(body.app_password)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    db.execute(
-        "UPDATE recovery_emails SET app_password = ? WHERE id = ?",
-        [clean_pw or None, email_id],
-    )
+    if clean_pw:
+        ok, reason = verify_imap_credentials(rec_email, clean_pw, imap_factory=imap_factory)
+        if not ok:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{rec_email}: IMAP verification failed — {reason}",
+            )
+        db.execute(
+            "UPDATE recovery_emails SET app_password = ? WHERE id = ?",
+            [clean_pw, email_id],
+        )
+    else:
+        # Clearing the App Password removes verification capability -> auto-pause immediately
+        db.execute(
+            "UPDATE recovery_emails SET app_password = NULL, is_active = 0 WHERE id = ?",
+            [email_id],
+        )
     db.commit()
 
     updated = db.execute(

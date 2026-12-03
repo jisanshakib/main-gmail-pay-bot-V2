@@ -1052,19 +1052,47 @@ async def _run_recovery_verification_bg(
                     break
                 await asyncio.sleep(min(poll_interval, remaining))
 
-        # ── Case A: Matched within 1 minute (or no App Password configured on this recovery email) ──
-        if matched or no_app_password:
+        # Strict gate: if recovery inbox has no App Password configured, NEVER submit unverified to Admin Submissions
+        if no_app_password:
+            await state.clear()
+            _spawn_bg(_cleanup_active_task_messages(bot, data, fallback_chat_id=chat_id))
+            _spawn_bg(
+                api.record_verification_session(
+                    telegram_id=tg_id,
+                    email=submitted_email,
+                    recovery_email=recovery_email,
+                    attempt_count=attempt,
+                    status="cancelled",
+                )
+            )
+            await _send_chat_message(
+                bot,
+                message,
+                chat_id,
+                tr(
+                    lang,
+                    "⚠️ This recovery email is temporarily unavailable for IMAP verification. "
+                    "Your session was cleared without submitting. Please tap <b>📋 Get Task</b> for a new task.",
+                    "⚠️ এই রিকভারি ইমেইলটি বর্তমানে স্বয়ংক্রিয় যাচাইয়ের জন্য প্রস্তুত নয়। "
+                    "কোনো আনভেরিফাইড সাবমিশন পাঠানো হয়নি — অনুগ্রহ করে <b>📋 কাজ নিন</b> ট্যাপ করে নতুন টাস্ক নিন।",
+                ),
+                main_menu_keyboard(lang),
+            )
+            return
+
+        # ── Case A: Matched within 1 minute -> save verified Pending submission for manual admin approval ──
+        if matched and matched_msg_id:
             try:
                 await api.submit_account(
                     telegram_id=tg_id,
                     submission_type=sub_type_raw,
                     email=submitted_email,
                     password=submitted_password,
-                    recovery_email=recovery_email or None,
+                    recovery_email=recovery_email,
                     secret_key_2fa=secret_key_2fa,
                     assigned_at=str(assigned_at) if assigned_at else None,
-                    recovery_verified=matched,
-                    verification_message_id=matched_msg_id if matched else None,
+                    recovery_verified=True,
+                    verification_message_id=matched_msg_id,
                 )
             except APIError as exc:
                 if exc.status == 410 or "expired" in (exc.detail or "").lower():
@@ -1104,51 +1132,28 @@ async def _run_recovery_verification_bg(
                 )
                 return
 
-            if matched:
-                _spawn_bg(
-                    api.record_verification_session(
-                        telegram_id=tg_id,
-                        email=submitted_email,
-                        recovery_email=recovery_email,
-                        attempt_count=attempt,
-                        status="verified",
-                        message_id=matched_msg_id,
-                    )
+            _spawn_bg(
+                api.record_verification_session(
+                    telegram_id=tg_id,
+                    email=submitted_email,
+                    recovery_email=recovery_email,
+                    attempt_count=attempt,
+                    status="verified",
+                    message_id=matched_msg_id,
                 )
+            )
 
             await state.clear()
             _spawn_bg(_cleanup_active_task_messages(bot, data, fallback_chat_id=chat_id))
 
             reward_line_bn = f"\n💰 <b>পেন্ডিং পুরস্কার:</b> <b>{reward_display}</b>" if reward_display else ""
-            reward_line_en = f"💰 <b>Pending Reward:</b> <b>{reward_display}</b>\n" if reward_display else ""
-
-            if matched:
-                # Case A exact Bengali acceptance message — ALWAYS remains Pending for manual admin approval
-                confirm_msg = (
-                    "✅ <b>আপনার সাবমিট দেওয়া ইমেইলটি গ্রহণ করা হয়েছে, অ্যাডমিনের কনফার্মের অপেক্ষায় রয়েছে।</b>\n\n"
-                    f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})"
-                    f"{reward_line_bn}\n"
-                    "📌 <b>অবস্থা:</b> রিকভারি ভেরিফাইড • অ্যাডমিন কনফার্মের অপেক্ষায়"
-                )
-            else:
-                confirm_msg = tr(
-                    lang,
-                    "✅ <b>Submission Received!</b>\n\n"
-                    f"📧 <b>Gmail:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
-                    f"{reward_line_en}"
-                    "📌 <b>Status:</b> Pending admin review\n\n"
-                    "Your work for this Gmail account has been taken and recorded.\n"
-                    "You'll be notified and credited once an admin approves it. 🎉\n\n"
-                    "💡 Tap <b>📋 Get Task</b> anytime to create another Gmail right away!",
-                    "✅ <b>সাবমিশন গ্রহণ করা হয়েছে!</b>\n\n"
-                    f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
-                    f"{reward_line_bn}\n"
-                    "📌 <b>অবস্থা:</b> অ্যাডমিন রিভিউয়ের জন্য পেন্ডিং\n\n"
-                    "এই জিমেইল অ্যাকাউন্টের জন্য আপনার কাজ সফলভাবে গ্রহণ করা হয়েছে।\n"
-                    "অ্যাডমিন অনুমোদন করলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
-                    "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করুন!",
-                )
-
+            # Case A exact Bengali acceptance message — ALWAYS remains Pending for manual admin approval
+            confirm_msg = (
+                "✅ <b>আপনার সাবমিট দেওয়া ইমেইলটি গ্রহণ করা হয়েছে, অ্যাডমিনের কনফার্মের অপেক্ষায় রয়েছে।</b>\n\n"
+                f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})"
+                f"{reward_line_bn}\n"
+                "📌 <b>অবস্থা:</b> রিকভারি ভেরিফাইড • অ্যাডমিন কনফার্মের অপেক্ষায়"
+            )
             await _send_chat_message(bot, message, chat_id, confirm_msg, main_menu_keyboard(lang))
             return
 

@@ -444,6 +444,8 @@ def assign_task(telegram_id: int, db=Depends(get_db)):
         WHERE id = (
             SELECT id FROM recovery_emails
             WHERE COALESCE(is_active, 1) = 1
+              AND app_password IS NOT NULL
+              AND TRIM(app_password) != ''
             ORDER BY COALESCE(usage_count, 0) ASC, id ASC
             LIMIT 1
         )
@@ -454,7 +456,7 @@ def assign_task(telegram_id: int, db=Depends(get_db)):
     if not rec_row:
         raise HTTPException(
             status_code=404,
-            detail="No active recovery emails are configured right now. Please try again later.",
+            detail="No verified active recovery emails are configured right now. Please try again later.",
         )
 
     recovery_email = str(rec_row[1]).strip()
@@ -649,25 +651,53 @@ def submit_account(submission: SubmissionCreate, db=Depends(get_db)):
     rate_key = "normal_rate" if sub_type == "normal" else "two_fa_rate"
     rate = _get_cached_setting_float(db, rate_key, 0.0)
 
-    # Server-side validation of IMAP recovery verification claim (prevents forged badges; NEVER auto-approves!)
-    verified_flag = 0
-    verified_at: str | None = None
-    verified_msg_id: str | None = None
-    verification_status = "unverified"
+    # STRICT RECOVERY-VERIFICATION GATE:
+    # NEVER create/persist a submission unless a real IMAP-verified Message-ID was atomically claimed
+    # in verified_recovery_messages for this exact (email, recovery_email, telegram_id) and has not
+    # already been attached to any prior submission. (NEVER auto-approves — ALWAYS saves as 'pending'.)
     candidate_msg_id = (submission.verification_message_id or "").strip().lower()
-    if submission.recovery_verified and candidate_msg_id:
-        vrow = db.execute(
-            "SELECT message_id, verified_at FROM verified_recovery_messages "
-            "WHERE message_id = ? AND LOWER(submitted_email) = ? AND telegram_id = ?",
-            [candidate_msg_id, email, int(submission.telegram_id)],
-        ).fetchone()
-        if vrow:
-            verified_flag = 1
-            verified_msg_id = str(vrow[0])
-            verified_at = str(vrow[1] or now)
-            verification_status = "verified"
+    if not (submission.recovery_verified and candidate_msg_id and recovery_email):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "recovery_not_verified",
+                "message": "Recovery email IMAP verification is required before submitting to admin.",
+            },
+        )
 
-    # Insert submission (ALWAYS 'pending' for manual admin approval) + credit pending_balance in ONE atomic transaction
+    vrow = db.execute(
+        "SELECT message_id, verified_at, LOWER(recovery_email) FROM verified_recovery_messages "
+        "WHERE message_id = ? AND LOWER(submitted_email) = ? AND telegram_id = ?",
+        [candidate_msg_id, email, int(submission.telegram_id)],
+    ).fetchone()
+    if not vrow or str(vrow[2] or "").strip().lower() != recovery_email.lower():
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "recovery_not_verified",
+                "message": "No valid IMAP recovery verification record matched this submission.",
+            },
+        )
+
+    already_attached = db.execute(
+        "SELECT 1 FROM submissions WHERE LOWER(COALESCE(verification_message_id, '')) = ?",
+        [candidate_msg_id],
+    ).fetchone()
+    if already_attached:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "verification_message_reused",
+                "message": "This recovery verification notification has already been used for another submission.",
+            },
+        )
+
+    verified_flag = 1
+    verified_msg_id = str(vrow[0])
+    verified_at = str(vrow[1] or now)
+    verification_status = "verified"
+
+    # Insert verified submission (ALWAYS 'pending' for manual admin approval) + credit pending_balance atomically
     try:
         db.execute(
             """

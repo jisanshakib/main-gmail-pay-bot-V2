@@ -19,6 +19,7 @@ import html as html_lib
 import imaplib
 import logging
 import re
+import socket
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
@@ -78,6 +79,63 @@ def mask_app_password(raw: Optional[str]) -> Optional[str]:
         return None
     tail = clean[-4:] if len(clean) >= 4 else clean
     return f"•••• •••• •••• {tail}"
+
+
+def verify_imap_credentials(
+    recovery_email: str,
+    app_password: str,
+    *,
+    imap_host: str = IMAP_HOST,
+    imap_port: int = IMAP_PORT,
+    timeout: int = 12,
+    imap_factory: Optional[Callable[..., imaplib.IMAP4_SSL]] = None,
+) -> tuple[bool, str]:
+    """Verify live Gmail IMAP login and read-only INBOX capability for a recovery email + 16-digit App Password.
+    Returns (True, 'IMAP verified') on success or (False, actionable_reason) on failure."""
+    rec_email = (recovery_email or "").strip().lower()
+    if not rec_email or "@" not in rec_email:
+        return False, "A valid recovery Gmail address is required."
+
+    try:
+        clean_pw = validate_app_password(app_password)
+    except ValueError as exc:
+        return False, str(exc)
+
+    if not clean_pw:
+        return False, "A 16-digit Gmail App Password is required for automatic IMAP verification."
+
+    factory = imap_factory or imaplib.IMAP4_SSL
+    conn = None
+    try:
+        conn = factory(imap_host, imap_port, timeout=timeout)
+        typ, _ = conn.login(rec_email, clean_pw)
+        if typ != "OK":
+            return False, "Gmail IMAP authentication failed. Verify 2-Step Verification and your 16-digit App Password."
+        sel_status, _ = conn.select("INBOX", readonly=True)
+        if sel_status != "OK":
+            return False, "IMAP login succeeded, but INBOX could not be opened. Ensure IMAP access is enabled in Gmail settings."
+        return True, "IMAP login and INBOX access verified."
+    except imaplib.IMAP4.error as exc:
+        logger.warning("[IMAP] Credential check failed for %s: %s", rec_email, exc)
+        return (
+            False,
+            f"Gmail IMAP authentication failed ({exc}). Enable 2-Step Verification and use a valid 16-digit App Password.",
+        )
+    except (TimeoutError, socket.timeout):
+        logger.warning("[IMAP] Credential check timed out for %s", rec_email)
+        return False, f"Connection to {imap_host}:{imap_port} timed out after {timeout}s. Please check network/firewall and retry."
+    except socket.gaierror as exc:
+        logger.warning("[IMAP] DNS resolution failed for %s: %s", rec_email, exc)
+        return False, f"Could not resolve {imap_host} ({exc}). Please check server internet access."
+    except Exception as exc:
+        logger.warning("[IMAP] Credential check error for %s: %s", rec_email, exc)
+        return False, f"Could not connect to Gmail IMAP ({exc})."
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
 
 
 def normalize_gmail_address(addr: str) -> str:
