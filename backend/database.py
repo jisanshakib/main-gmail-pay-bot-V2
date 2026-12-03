@@ -304,6 +304,11 @@ POSTGRES_SCHEMA = [
         total_strikes          INTEGER DEFAULT 0,
         is_banned              INTEGER DEFAULT 0,
         block_until            TEXT,
+        referred_by            BIGINT,
+        referral_rewarded      INTEGER DEFAULT 0,
+        referral_count         INTEGER DEFAULT 0,
+        qualified_referrals    INTEGER DEFAULT 0,
+        referral_earnings      DOUBLE PRECISION DEFAULT 0.0,
         created_at             TEXT
     )
     """,
@@ -336,6 +341,7 @@ POSTGRES_SCHEMA = [
     CREATE TABLE IF NOT EXISTS recovery_emails (
         id           SERIAL PRIMARY KEY,
         email        TEXT UNIQUE NOT NULL,
+        app_password TEXT,
         is_active    INTEGER DEFAULT 1,
         usage_count  INTEGER DEFAULT 0,
         last_used_at TEXT,
@@ -353,16 +359,41 @@ POSTGRES_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS submissions (
+        id                      SERIAL PRIMARY KEY,
+        telegram_id             BIGINT NOT NULL,
+        submission_type         TEXT NOT NULL CHECK (submission_type IN ('normal', '2fa')),
+        email                   TEXT UNIQUE NOT NULL,
+        password                TEXT NOT NULL,
+        recovery_email          TEXT,
+        secret_key_2fa          TEXT,
+        status                  TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+        exported                INTEGER DEFAULT 0,
+        recovery_verified       INTEGER DEFAULT 0,
+        recovery_verified_at    TEXT,
+        verification_message_id TEXT,
+        verification_status     TEXT DEFAULT 'unverified',
+        submitted_at            TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS verified_recovery_messages (
+        message_id      TEXT PRIMARY KEY,
+        recovery_email  TEXT NOT NULL,
+        submitted_email TEXT NOT NULL,
+        telegram_id     BIGINT NOT NULL,
+        verified_at     TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS recovery_verification_sessions (
         id              SERIAL PRIMARY KEY,
         telegram_id     BIGINT NOT NULL,
-        submission_type TEXT NOT NULL CHECK (submission_type IN ('normal', '2fa')),
-        email           TEXT UNIQUE NOT NULL,
-        password        TEXT NOT NULL,
-        recovery_email  TEXT,
-        secret_key_2fa  TEXT,
-        status          TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
-        exported        INTEGER DEFAULT 0,
-        submitted_at    TEXT
+        email           TEXT NOT NULL,
+        recovery_email  TEXT NOT NULL,
+        attempt_count   INTEGER DEFAULT 0,
+        status          TEXT NOT NULL,
+        message_id      TEXT,
+        updated_at      TEXT NOT NULL
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_submissions_status_type ON submissions (status, submission_type)",
@@ -371,6 +402,8 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_submissions_lower_email ON submissions (LOWER(email))",
     "CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals (status)",
     "CREATE INDEX IF NOT EXISTS idx_recovery_active_usage ON recovery_emails (is_active, usage_count)",
+    "CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users (referred_by)",
+    "CREATE INDEX IF NOT EXISTS idx_vrm_recovery_email ON verified_recovery_messages (LOWER(recovery_email))",
 ]
 
 SQLITE_SCHEMA = [
@@ -386,6 +419,11 @@ SQLITE_SCHEMA = [
         total_strikes          INTEGER DEFAULT 0,
         is_banned              INTEGER DEFAULT 0,
         block_until            TEXT,
+        referred_by            INTEGER,
+        referral_rewarded      INTEGER DEFAULT 0,
+        referral_count         INTEGER DEFAULT 0,
+        qualified_referrals    INTEGER DEFAULT 0,
+        referral_earnings      REAL DEFAULT 0.0,
         created_at             TEXT DEFAULT (datetime('now'))
     )
     """,
@@ -418,6 +456,7 @@ SQLITE_SCHEMA = [
     CREATE TABLE IF NOT EXISTS recovery_emails (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
         email        TEXT UNIQUE NOT NULL,
+        app_password TEXT,
         is_active    INTEGER DEFAULT 1,
         usage_count  INTEGER DEFAULT 0,
         last_used_at TEXT,
@@ -435,16 +474,41 @@ SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS submissions (
+        id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+        telegram_id             INTEGER NOT NULL,
+        submission_type         TEXT NOT NULL CHECK (submission_type IN ('normal', '2fa')),
+        email                   TEXT UNIQUE NOT NULL,
+        password                TEXT NOT NULL,
+        recovery_email          TEXT,
+        secret_key_2fa          TEXT,
+        status                  TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+        exported                INTEGER DEFAULT 0,
+        recovery_verified       INTEGER DEFAULT 0,
+        recovery_verified_at    TEXT,
+        verification_message_id TEXT,
+        verification_status     TEXT DEFAULT 'unverified',
+        submitted_at            TEXT DEFAULT (datetime('now'))
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS verified_recovery_messages (
+        message_id      TEXT PRIMARY KEY,
+        recovery_email  TEXT NOT NULL,
+        submitted_email TEXT NOT NULL,
+        telegram_id     INTEGER NOT NULL,
+        verified_at     TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS recovery_verification_sessions (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
         telegram_id     INTEGER NOT NULL,
-        submission_type TEXT NOT NULL CHECK (submission_type IN ('normal', '2fa')),
-        email           TEXT UNIQUE NOT NULL,
-        password        TEXT NOT NULL,
-        recovery_email  TEXT,
-        secret_key_2fa  TEXT,
-        status          TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
-        exported        INTEGER DEFAULT 0,
-        submitted_at    TEXT DEFAULT (datetime('now'))
+        email           TEXT NOT NULL,
+        recovery_email  TEXT NOT NULL,
+        attempt_count   INTEGER DEFAULT 0,
+        status          TEXT NOT NULL,
+        message_id      TEXT,
+        updated_at      TEXT NOT NULL
     )
     """,
 ]
@@ -493,12 +557,26 @@ def ensure_gmail_schema(db: DBConnection, force: bool = False) -> None:
     _ensure_columns(db, "users", {
         "language": "TEXT",
         "full_name": "TEXT",
+        "referred_by": "BIGINT" if db.is_postgres else "INTEGER",
+        "referral_rewarded": "INTEGER DEFAULT 0",
+        "referral_count": "INTEGER DEFAULT 0",
+        "qualified_referrals": "INTEGER DEFAULT 0",
+        "referral_earnings": "DOUBLE PRECISION DEFAULT 0.0" if db.is_postgres else "REAL DEFAULT 0.0",
     })
+    try:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users (referred_by)")
+    except Exception:
+        pass
     _ensure_columns(db, "submissions", {
         "recovery_email": "TEXT",
         "exported": "INTEGER DEFAULT 0",
+        "recovery_verified": "INTEGER DEFAULT 0",
+        "recovery_verified_at": "TEXT",
+        "verification_message_id": "TEXT",
+        "verification_status": "TEXT DEFAULT 'unverified'",
     })
     _ensure_columns(db, "recovery_emails", {
+        "app_password": "TEXT",
         "is_active": "INTEGER DEFAULT 1",
         "usage_count": "INTEGER DEFAULT 0",
         "last_used_at": "TEXT",

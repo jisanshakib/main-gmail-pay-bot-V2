@@ -41,6 +41,7 @@ from bot.middleware import (
     is_user_registered,
     mark_user_registered,
     needs_profile_sync,
+    parse_referral_payload,
 )
 from bot.welcome_cache import welcome_cache
 
@@ -188,8 +189,14 @@ async def cmd_start(
 
     # Cold path (first /start before language chosen, or after bot restart without middleware hit)
     user_lang = None
+    referred_by = parse_referral_payload(message.text, tg_id)
     try:
-        user_data = await api.register_user(tg_id, username, full_name=full_name)
+        user_data = await api.register_user(
+            tg_id,
+            username,
+            full_name=full_name,
+            referred_by=referred_by,
+        )
         mark_user_registered(tg_id, username, full_name=full_name)
         user_lang = normalize_lang(user_data.get("language") if isinstance(user_data, dict) else None)
     except APIError as exc:

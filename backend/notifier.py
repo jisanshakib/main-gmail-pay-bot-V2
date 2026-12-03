@@ -242,3 +242,21 @@ def notify_balance_adjusted(
     if clean_reason:
         lines.append(f"📝 <b>Note:</b> {_esc(clean_reason)}")
     send_telegram_notification(telegram_id, "\n".join(lines))
+
+
+def notify_referral_bonus(
+    referrer_id: int,
+    referred_telegram_id: int,
+    bonus_usd: float,
+    new_balance: Optional[float] = None,
+) -> None:
+    """Notify a referrer when their invited friend's first Gmail is approved and ref_bonus is credited."""
+    lines = [
+        "🤝 <b>Referral Bonus Credited!</b>\n",
+        f"👤 <b>Invited User:</b> <code>{int(referred_telegram_id)}</code> completed their first approved task.",
+        f"🎁 <b>Referral Bonus:</b> <b>+${float(bonus_usd):.2f}</b>",
+    ]
+    if new_balance is not None:
+        lines.append(f"💰 <b>Available Balance:</b> <b>${float(new_balance):.2f}</b>")
+    lines.append("\nKeep sharing your referral link from Profile to earn more! 🎉")
+    send_telegram_notification(referrer_id, "\n".join(lines))

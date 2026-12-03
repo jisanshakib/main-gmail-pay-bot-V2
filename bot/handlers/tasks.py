@@ -40,6 +40,7 @@ from bot.i18n import (
     BTN_TASK_EDIT_2FA,
     BTN_TASK_FINAL_SUBMIT,
     BTN_TASK_READY_CONFIRM,
+    BTN_TASK_RETRY_RECOVERY,
     BTN_WITHDRAW,
     TASK_2FA_PREFIXES,
     TASK_NORMAL_PREFIXES,
@@ -54,6 +55,7 @@ from bot.keyboards import (
     task_2fa_key_reply_keyboard,
     task_final_confirm_reply_keyboard,
     task_ready_reply_keyboard,
+    task_recovery_retry_reply_keyboard,
     task_type_reply_keyboard,
 )
 
@@ -62,8 +64,13 @@ router = Router(name="tasks")
 
 _BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
 _BG_TASKS: set[asyncio.Task] = set()
-# Synchronous per-user in-flight submission lock (eliminates double-tap & Cancel-vs-Submit races)
+# Synchronous per-user in-flight submission & verification locks (eliminates double-tap & Cancel-vs-Submit races)
 _submitting_users: set[int] = set()
+_verifying_users: set[int] = set()
+
+# 1-minute (60s) non-blocking IMAP verification window & polling interval
+RECOVERY_VERIFY_WINDOW_SECONDS = 60.0
+RECOVERY_VERIFY_POLL_INTERVAL = 5.0
 _MENU_BUTTON_TEXTS = (
     BTN_GET_TASK | BTN_BALANCE | BTN_WITHDRAW | BTN_PROFILE | BTN_CHANNEL | BTN_ABOUT_BOT | BTN_SETTINGS
 )
@@ -121,6 +128,8 @@ class SubmissionFSM(StatesGroup):
     reviewing_task = State()
     waiting_2fa_key = State()
     confirming = State()
+    verifying_recovery = State()
+    waiting_recovery_retry = State()
 
 
 def _esc(val: object) -> str:
@@ -377,7 +386,7 @@ async def btn_get_task(
     tg_id = message.from_user.id  # type: ignore[union-attr]
     lang = "en"
 
-    if tg_id in _submitting_users:
+    if tg_id in _submitting_users or tg_id in _verifying_users:
         return
 
     try:
@@ -516,6 +525,8 @@ async def btn_get_task(
             password=password,
             recovery_email=recovery,
             is_submitting=False,
+            recovery_attempts=0,
+            recovery_warning_sent=False,
         )
         await state.set_state(SubmissionFSM.choosing_type)
 
@@ -541,16 +552,15 @@ async def btn_get_task(
 @router.message(StateFilter(SubmissionFSM), F.text.in_(BTN_TASK_CANCEL))
 async def msg_task_cancel(message: Message, state: FSMContext) -> None:
     tg_id = message.from_user.id  # type: ignore[union-attr]
-    if tg_id in _submitting_users:
+    if tg_id in _submitting_users or tg_id in _verifying_users:
         lang = await get_user_lang(tg_id)
         await message.answer(
             tr(
                 lang,
-                "ℹ️ This task is already being submitted and can no longer be cancelled.",
-                "ℹ️ এই টাস্কটি ইতিমধ্যে সাবমিট করা হচ্ছে, তাই বাতিল করা যাবে না।",
+                "⏳ Recovery email verification is currently running. Please wait 1 minute for it to finish.",
+                "⏳ রিকভারি ইমেইল যাচাই চলছে। অনুগ্রহ করে ১ মিনিট অপেক্ষা করুন।",
             ),
             parse_mode="HTML",
-            reply_markup=main_menu_keyboard(lang),
         )
         return
 
@@ -899,120 +909,378 @@ async def msg_confirm_or_edit(
         )
         return
 
-    if tg_id in _submitting_users or data.get("is_submitting"):
+    if tg_id in _submitting_users or tg_id in _verifying_users or data.get("is_submitting"):
         return
 
-    # Lock submission synchronously + in FSM so Cancel cannot abort an in-flight submit
+    await _start_recovery_verification(message, state, lang=lang, data=data, attempt=1)
+
+
+# ── 7b. Non-blocking 1-Minute IMAP Verification, Single Warning & 2nd-Attempt Cancel ──
+
+async def _send_chat_message(
+    bot: Optional[Bot],
+    message: Message,
+    chat_id: int,
+    text: str,
+    reply_markup: Optional[ReplyKeyboardMarkup] = None,
+) -> Optional[Message]:
+    if bot is not None:
+        return await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
+    return await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=reply_markup,
+    )
+
+
+async def _start_recovery_verification(
+    message: Message,
+    state: FSMContext,
+    *,
+    lang: str,
+    data: dict,
+    attempt: int,
+) -> asyncio.Task | None:
+    """Immediately send the 1-minute wait notice and launch non-blocking IMAP verification in background."""
+    tg_id = message.from_user.id  # type: ignore[union-attr]
+    if tg_id in _submitting_users or tg_id in _verifying_users:
+        return None
+
     _submitting_users.add(tg_id)
+    _verifying_users.add(tg_id)
+
+    submitted_email = str(data.get("email") or data.get("assigned_email") or "").strip()
+    recovery_email = str(data.get("recovery_email") or "").strip()
+    chat_id = int(data.get("task_chat_id") or message.chat.id)
+
     try:
-        await state.update_data(is_submitting=True)
+        await state.update_data(is_submitting=True, recovery_attempts=attempt)
+        await state.set_state(SubmissionFSM.verifying_recovery)
 
-        submitted_email = str(data.get("email") or data.get("assigned_email") or "").strip()
-        submitted_password = str(data.get("password") or data.get("assigned_password") or "").strip()
-        sub_type_label = sub_type_raw.upper()
-        reward_display = str(data.get("reward_display") or "").strip()
-        assigned_at = data.get("task_assigned_at")
+        # Immediately notify user to wait 1 minute while recovery inbox is checked (non-blocking)
+        wait_notice = tr(
+            lang,
+            "⏳ <b>Recovery Email Verification Started</b>\n\n"
+            f"📧 <b>Gmail:</b> <code>{_esc(submitted_email)}</code>\n"
+            f"🔄 <b>Recovery Email:</b> <code>{_esc(recovery_email)}</code>\n\n"
+            "Please wait <b>1 minute</b> while we check the recovery inbox for Google's confirmation email.",
+            "⏳ <b>রিকভারি ইমেইল যাচাই শুরু হয়েছে</b>\n\n"
+            f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code>\n"
+            f"🔄 <b>রিকভারি ইমেইল:</b> <code>{_esc(recovery_email)}</code>\n\n"
+            "আপনার রিকভারি ইমেইল ইনবক্স চেক করা হচ্ছে। অনুগ্রহ করে <b>১ মিনিট</b> অপেক্ষা করুন — যাচাই শেষ হলেই আপনাকে জানানো হবে।",
+        )
+        await message.answer(wait_notice, parse_mode="HTML")
 
-        # Update card status in background while immediately calling backend submit_account
-        _spawn_bg(
-            _edit_task_panel(
-                message.bot,
-                state,
-                tr(lang, "⏳ Submitting your Gmail account...", "⏳ আপনার জিমেইল অ্যাকাউন্ট সাবমিট করা হচ্ছে..."),
-                fallback_chat_id=message.chat.id,
-                data=data,
+        return _spawn_bg(
+            _run_recovery_verification_bg(
+                bot=message.bot,
+                message=message,
+                state=state,
+                tg_id=tg_id,
+                chat_id=chat_id,
+                lang=lang,
+                data=dict(data),
+                attempt=attempt,
             )
         )
+    except Exception:
+        _verifying_users.discard(tg_id)
+        _submitting_users.discard(tg_id)
+        raise
 
-        try:
-            await api.submit_account(
-                telegram_id=tg_id,
-                submission_type=sub_type_raw,
-                email=submitted_email,
-                password=submitted_password,
-                recovery_email=data.get("recovery_email"),
-                secret_key_2fa=data.get("secret_key_2fa"),
-                assigned_at=str(assigned_at) if assigned_at else None,
-            )
-        except APIError as exc:
-            if exc.status == 410 or "expired" in (exc.detail or "").lower():
-                await _handle_expired_task(message, state, lang, data=data)
-                return
-            if _is_submission_rate_limit_error(exc):
+
+async def _run_recovery_verification_bg(
+    *,
+    bot: Optional[Bot],
+    message: Message,
+    state: FSMContext,
+    tg_id: int,
+    chat_id: int,
+    lang: str,
+    data: dict,
+    attempt: int,
+) -> None:
+    """Background 60-second IMAP polling worker — never blocks the Aiogram event loop."""
+    sub_type_raw = str(data.get("submission_type") or "normal").strip().lower()
+    sub_type_label = sub_type_raw.upper()
+    submitted_email = str(data.get("email") or data.get("assigned_email") or "").strip()
+    submitted_password = str(data.get("password") or data.get("assigned_password") or "").strip()
+    recovery_email = str(data.get("recovery_email") or "").strip()
+    secret_key_2fa = data.get("secret_key_2fa")
+    reward_display = str(data.get("reward_display") or "").strip()
+    assigned_at = data.get("task_assigned_at")
+    warning_already_sent = bool(data.get("recovery_warning_sent", False))
+
+    try:
+        matched = False
+        no_app_password = False
+        matched_msg_id: Optional[str] = None
+
+        if not recovery_email:
+            no_app_password = True
+        else:
+            deadline = time.monotonic() + float(RECOVERY_VERIFY_WINDOW_SECONDS)
+            poll_interval = max(0.01, float(RECOVERY_VERIFY_POLL_INTERVAL))
+            while True:
+                try:
+                    res = await api.verify_recovery_check(
+                        telegram_id=tg_id,
+                        email=submitted_email,
+                        recovery_email=recovery_email,
+                        assigned_at=str(assigned_at) if assigned_at else None,
+                    )
+                except Exception as exc:
+                    logger.warning("verify_recovery_check error for %s: %s", tg_id, exc)
+                    res = {"status": "imap_error", "detail": str(exc)}
+
+                st = str(res.get("status") or "not_found").strip().lower() if isinstance(res, dict) else "not_found"
+                if st == "matched":
+                    matched = True
+                    matched_msg_id = str(res.get("message_id") or "").strip() or None
+                    break
+                if st == "no_app_password":
+                    no_app_password = True
+                    break
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(poll_interval, remaining))
+
+        # ── Case A: Matched within 1 minute (or no App Password configured on this recovery email) ──
+        if matched or no_app_password:
+            try:
+                await api.submit_account(
+                    telegram_id=tg_id,
+                    submission_type=sub_type_raw,
+                    email=submitted_email,
+                    password=submitted_password,
+                    recovery_email=recovery_email or None,
+                    secret_key_2fa=secret_key_2fa,
+                    assigned_at=str(assigned_at) if assigned_at else None,
+                    recovery_verified=matched,
+                    verification_message_id=matched_msg_id if matched else None,
+                )
+            except APIError as exc:
+                if exc.status == 410 or "expired" in (exc.detail or "").lower():
+                    await _handle_expired_task(message, state, lang, data=data)
+                    return
+                if _is_submission_rate_limit_error(exc):
+                    await state.clear()
+                    _spawn_bg(_cleanup_active_task_messages(bot, data, fallback_chat_id=chat_id))
+                    await _send_chat_message(
+                        bot, message, chat_id, _format_rate_limit_notice(exc, lang), main_menu_keyboard(lang)
+                    )
+                    return
                 await state.clear()
-                _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id))
-                await message.answer(
-                    _format_rate_limit_notice(exc, lang),
-                    parse_mode="HTML",
-                    reply_markup=main_menu_keyboard(lang),
+                _spawn_bg(_cleanup_active_task_messages(bot, data, fallback_chat_id=chat_id))
+                await _send_chat_message(
+                    bot,
+                    message,
+                    chat_id,
+                    tr(
+                        lang,
+                        f"❌ Submission failed: {_esc(exc.detail or 'Unknown error')}",
+                        f"❌ সাবমিশন ব্যর্থ হয়েছে: {_esc(exc.detail or 'অজানা ত্রুটি')}",
+                    ),
+                    main_menu_keyboard(lang),
                 )
                 return
+            except Exception as exc:
+                logger.error("submit_account failed for %s: %s", tg_id, exc)
+                await state.clear()
+                _spawn_bg(_cleanup_active_task_messages(bot, data, fallback_chat_id=chat_id))
+                await _send_chat_message(
+                    bot,
+                    message,
+                    chat_id,
+                    tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
+                    main_menu_keyboard(lang),
+                )
+                return
+
+            if matched:
+                _spawn_bg(
+                    api.record_verification_session(
+                        telegram_id=tg_id,
+                        email=submitted_email,
+                        recovery_email=recovery_email,
+                        attempt_count=attempt,
+                        status="verified",
+                        message_id=matched_msg_id,
+                    )
+                )
+
             await state.clear()
-            _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id))
-            await message.answer(
-                tr(
+            _spawn_bg(_cleanup_active_task_messages(bot, data, fallback_chat_id=chat_id))
+
+            reward_line_bn = f"\n💰 <b>পেন্ডিং পুরস্কার:</b> <b>{reward_display}</b>" if reward_display else ""
+            reward_line_en = f"💰 <b>Pending Reward:</b> <b>{reward_display}</b>\n" if reward_display else ""
+
+            if matched:
+                # Case A exact Bengali acceptance message — ALWAYS remains Pending for manual admin approval
+                confirm_msg = (
+                    "✅ <b>আপনার সাবমিট দেওয়া ইমেইলটি গ্রহণ করা হয়েছে, অ্যাডমিনের কনফার্মের অপেক্ষায় রয়েছে।</b>\n\n"
+                    f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})"
+                    f"{reward_line_bn}\n"
+                    "📌 <b>অবস্থা:</b> রিকভারি ভেরিফাইড • অ্যাডমিন কনফার্মের অপেক্ষায়"
+                )
+            else:
+                confirm_msg = tr(
                     lang,
-                    f"❌ Submission failed: {_esc(exc.detail or 'Unknown error')}",
-                    f"❌ সাবমিশন ব্যর্থ হয়েছে: {_esc(exc.detail or 'অজানা ত্রুটি')}",
-                ),
-                parse_mode="HTML",
-                reply_markup=main_menu_keyboard(lang),
-            )
+                    "✅ <b>Submission Received!</b>\n\n"
+                    f"📧 <b>Gmail:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
+                    f"{reward_line_en}"
+                    "📌 <b>Status:</b> Pending admin review\n\n"
+                    "Your work for this Gmail account has been taken and recorded.\n"
+                    "You'll be notified and credited once an admin approves it. 🎉\n\n"
+                    "💡 Tap <b>📋 Get Task</b> anytime to create another Gmail right away!",
+                    "✅ <b>সাবমিশন গ্রহণ করা হয়েছে!</b>\n\n"
+                    f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
+                    f"{reward_line_bn}\n"
+                    "📌 <b>অবস্থা:</b> অ্যাডমিন রিভিউয়ের জন্য পেন্ডিং\n\n"
+                    "এই জিমেইল অ্যাকাউন্টের জন্য আপনার কাজ সফলভাবে গ্রহণ করা হয়েছে।\n"
+                    "অ্যাডমিন অনুমোদন করলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
+                    "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করুন!",
+                )
+
+            await _send_chat_message(bot, message, chat_id, confirm_msg, main_menu_keyboard(lang))
             return
-        except Exception as exc:
-            logger.error("submit_account failed for %s: %s", tg_id, exc)
-            await state.clear()
-            _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=message.chat.id))
-            await message.answer(
-                tr(lang, "❌ Connection error. Please try again later.", "❌ সংযোগে সমস্যা হয়েছে। পরে আবার চেষ্টা করুন।"),
-                parse_mode="HTML",
-                reply_markup=main_menu_keyboard(lang),
+
+        # ── Case B: NOT matched within 1 minute (1st attempt -> SINGLE Bengali warning + allow retry) ──
+        if attempt == 1 and not warning_already_sent:
+            # Keep session alive cleanly for 1 retry and mark warning_sent=True so warning is NEVER duplicated
+            refreshed_ts = max(
+                float(data.get("task_assigned_ts") or time.time()),
+                time.time() - max(0, _task_expiry_seconds() - 300),
+            )
+            await state.update_data(
+                is_submitting=False,
+                recovery_attempts=1,
+                recovery_warning_sent=True,
+                task_assigned_ts=refreshed_ts,
+            )
+            await state.set_state(SubmissionFSM.waiting_recovery_retry)
+
+            _spawn_bg(
+                api.record_verification_session(
+                    telegram_id=tg_id,
+                    email=submitted_email,
+                    recovery_email=recovery_email,
+                    attempt_count=1,
+                    status="warning_sent",
+                )
+            )
+
+            warn_msg = (
+                "⚠️ <b>সতর্কবার্তা: রিকভারি ইমেইল এখনো যুক্ত করা হয়নি!</b>\n\n"
+                f"আপনাকে দেওয়া রিকভারি ইমেইল:\n<code>{_esc(recovery_email)}</code>\n\n"
+                "১ মিনিট চেক করেও এই রিকভারি ইমেইলটি যুক্ত হওয়ার প্রমাণ পাওয়া যায়নি।\n"
+                f"অনুগ্রহ করে আপনার জিমেইলের <b>Recovery Email</b> অপশনে গিয়ে <code>{_esc(recovery_email)}</code> যুক্ত করুন — "
+                "অন্যথায় এই জিমেইলটি কাজ করবে না।\n\n"
+                "যুক্ত করার পর নিচের <b>🔄 আবার যাচাই করুন</b> বাটনে ট্যাপ করে পুনরায় চেষ্টা করুন (২য় বার ব্যর্থ হলে সেশন বাতিল হয়ে যাবে)।"
+            )
+            await _send_chat_message(
+                bot, message, chat_id, warn_msg, task_recovery_retry_reply_keyboard(lang)
             )
             return
 
-        # 1. Clear FSM state immediately (submitted task is now locked — cannot be cancelled)
-        chat_id = data.get("task_chat_id") or message.chat.id
+        # ── Case C: NOT matched within 1 minute on retry (2nd attempt -> CANCEL session cleanly) ──
         await state.clear()
-
-        # 2. Build ONE separate standalone confirmation message naming the specific Gmail + reward
-        reward_line_en = f"💰 <b>Pending Reward:</b> <b>{reward_display}</b>\n" if reward_display else ""
-        reward_line_bn = f"💰 <b>পেন্ডিং পুরস্কার:</b> <b>{reward_display}</b>\n" if reward_display else ""
-
-        confirm_msg = tr(
-            lang,
-            "✅ <b>Submission Received!</b>\n\n"
-            f"📧 <b>Gmail:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
-            f"{reward_line_en}"
-            "📌 <b>Status:</b> Pending admin review\n\n"
-            "Your work for this Gmail account has been taken and recorded.\n"
-            "You'll be notified and credited once an admin approves it. 🎉\n\n"
-            "💡 Tap <b>📋 Get Task</b> anytime to create another Gmail right away!",
-            "✅ <b>সাবমিশন গ্রহণ করা হয়েছে!</b>\n\n"
-            f"📧 <b>জিমেইল:</b> <code>{_esc(submitted_email)}</code> ({sub_type_label})\n"
-            f"{reward_line_bn}"
-            "📌 <b>অবস্থা:</b> অ্যাডমিন রিভিউয়ের জন্য পেন্ডিং\n\n"
-            "এই জিমেইল অ্যাকাউন্টের জন্য আপনার কাজ সফলভাবে গ্রহণ করা হয়েছে।\n"
-            "অ্যাডমিন অনুমোদন করলে আপনাকে জানানো হবে এবং ব্যালেন্স যোগ হবে। 🎉\n\n"
-            "💡 অপেক্ষা না করে এখনই <b>📋 কাজ নিন</b> ট্যাপ করে নতুন আরেকটি জিমেইল তৈরি করুন!",
+        _spawn_bg(_cleanup_active_task_messages(bot, data, fallback_chat_id=chat_id))
+        _spawn_bg(
+            api.record_verification_session(
+                telegram_id=tg_id,
+                email=submitted_email,
+                recovery_email=recovery_email,
+                attempt_count=attempt,
+                status="cancelled",
+            )
         )
 
-        # Offload task card & prompt deletion so user receives confirmation with zero delay
-        _spawn_bg(_cleanup_active_task_messages(message.bot, data, fallback_chat_id=chat_id))
-        if message.bot is not None:
-            await message.bot.send_message(
-                chat_id=chat_id,
-                text=confirm_msg,
-                parse_mode="HTML",
-                reply_markup=main_menu_keyboard(lang),
+        cancel_msg = (
+            "❌ <b>সেশন বাতিল করা হয়েছে</b>\n\n"
+            f"পুনরায় চেষ্টার পরও ১ মিনিটের মধ্যে আপনাকে দেওয়া রিকভারি ইমেইল (<code>{_esc(recovery_email)}</code>) "
+            "যুক্ত হওয়ার কোনো প্রমাণ পাওয়া যায়নি।\n"
+            "তাই আপনার এই টাস্ক সেশনটি বাতিল করা হয়েছে।\n\n"
+            "নতুন কাজ শুরু করতে নিচের <b>📋 কাজ নিন</b> বাটনে ট্যাপ করুন।"
+        )
+        await _send_chat_message(bot, message, chat_id, cancel_msg, main_menu_keyboard(lang))
+    except Exception as exc:
+        logger.exception("Unexpected error during recovery verification for %s: %s", tg_id, exc)
+        try:
+            await state.clear()
+            await _send_chat_message(
+                bot,
+                message,
+                chat_id,
+                tr(
+                    lang,
+                    "⚠️ Verification encountered an error. Please start a new task.",
+                    "⚠️ রিকভারি যাচাইয়ে সমস্যা হয়েছে। অনুগ্রহ করে নতুন টাস্ক নিন।",
+                ),
+                main_menu_keyboard(lang),
             )
-        else:
-            await message.answer(
-                confirm_msg,
-                parse_mode="HTML",
-                reply_markup=main_menu_keyboard(lang),
-            )
+        except Exception:
+            pass
     finally:
+        _verifying_users.discard(tg_id)
         _submitting_users.discard(tg_id)
+
+
+@router.message(SubmissionFSM.verifying_recovery)
+async def msg_while_verifying_recovery(message: Message) -> None:
+    """Politely inform the user if they tap anything while the 1-minute IMAP check is running."""
+    tg_id = message.from_user.id  # type: ignore[union-attr]
+    lang = await get_user_lang(tg_id)
+    await message.answer(
+        tr(
+            lang,
+            "⏳ Recovery email verification is still running. Please wait 1 minute for the result.",
+            "⏳ রিকভারি ইমেইল যাচাই এখনো চলছে। ফলাফলের জন্য অনুগ্রহ করে ১ মিনিট অপেক্ষা করুন।",
+        ),
+        parse_mode="HTML",
+    )
+
+
+@router.message(SubmissionFSM.waiting_recovery_retry)
+async def msg_recovery_retry(message: Message, state: FSMContext) -> None:
+    """Handle the user's single retry attempt after the 1st recovery-email warning."""
+    tg_id = message.from_user.id  # type: ignore[union-attr]
+    text = (message.text or "").strip()
+
+    if tg_id in _submitting_users or tg_id in _verifying_users:
+        return
+
+    lang_res, data_res = await asyncio.gather(
+        get_user_lang(tg_id), state.get_data(), return_exceptions=True
+    )
+    lang = lang_res if isinstance(lang_res, str) and lang_res in ("en", "bn") else "en"
+    data = data_res if isinstance(data_res, dict) else {}
+
+    if _is_task_expired(data):
+        await _handle_expired_task(message, state, lang, data=data)
+        return
+
+    if text not in BTN_TASK_RETRY_RECOVERY and text not in BTN_TASK_FINAL_SUBMIT:
+        await message.answer(
+            tr(
+                lang,
+                "👇 After adding the recovery email, tap <b>🔄 Retry Verification</b> below (or <b>❌ Cancel</b>):",
+                "👇 রিকভারি ইমেইল যুক্ত করার পর নিচের <b>🔄 আবার যাচাই করুন</b> বাটনে ট্যাপ করুন (অথবা <b>❌ বাতিল</b>):",
+            ),
+            parse_mode="HTML",
+            reply_markup=task_recovery_retry_reply_keyboard(lang),
+        )
+        return
+
+    next_attempt = max(2, int(data.get("recovery_attempts") or 1) + 1)
+    await _start_recovery_verification(message, state, lang=lang, data=data, attempt=next_attempt)
 
 
 # ── 8. Cancel pressed outside active task (submitted tasks cannot be cancelled)

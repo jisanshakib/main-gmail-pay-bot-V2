@@ -22,7 +22,14 @@ from .cache import (
     get_persistent_welcome_payload,
 )
 from .database import _open_connection
-from .models import SubmissionCreate, UserLanguageUpdate, UserRegister, WithdrawalRequest
+from .models import (
+    RecoverySessionRecordRequest,
+    RecoveryVerifyCheckRequest,
+    SubmissionCreate,
+    UserLanguageUpdate,
+    UserRegister,
+    WithdrawalRequest,
+)
 from .routes import bot as bot_routes
 
 
@@ -107,8 +114,18 @@ def direct_get_welcome_message() -> dict:
     return _run_with_db(lambda db: bot_routes.get_welcome_message(request=req, response=resp, db=db))
 
 
-def direct_register_user(telegram_id: int, username: str, full_name: Optional[str] = None) -> dict:
-    body = UserRegister(telegram_id=telegram_id, username=username, full_name=full_name)
+def direct_register_user(
+    telegram_id: int,
+    username: str,
+    full_name: Optional[str] = None,
+    referred_by: Optional[int] = None,
+) -> dict:
+    body = UserRegister(
+        telegram_id=telegram_id,
+        username=username,
+        full_name=full_name,
+        referred_by=referred_by,
+    )
     return _to_dict(_run_with_db(lambda db: bot_routes.register_user(body, db=db)))
 
 
@@ -137,6 +154,40 @@ def direct_assign_task(telegram_id: int) -> dict:
     return _to_dict(_run_with_db(lambda db: bot_routes.assign_task(telegram_id, db=db)))
 
 
+def direct_verify_recovery_check(
+    telegram_id: int,
+    email: str,
+    recovery_email: str,
+    assigned_at: Optional[str] = None,
+) -> dict:
+    body = RecoveryVerifyCheckRequest(
+        telegram_id=telegram_id,
+        email=email,
+        recovery_email=recovery_email,
+        assigned_at=assigned_at,
+    )
+    return _to_dict(_run_with_db(lambda db: bot_routes.verify_recovery_check(body, db=db)))
+
+
+def direct_record_verification_session(
+    telegram_id: int,
+    email: str,
+    recovery_email: str,
+    attempt_count: int,
+    status: str,
+    message_id: Optional[str] = None,
+) -> dict:
+    body = RecoverySessionRecordRequest(
+        telegram_id=telegram_id,
+        email=email,
+        recovery_email=recovery_email,
+        attempt_count=attempt_count,
+        status=status,
+        message_id=message_id,
+    )
+    return _to_dict(_run_with_db(lambda db: bot_routes.record_verification_session(body, db=db)))
+
+
 def direct_submit_account(
     telegram_id: int,
     submission_type: str,
@@ -145,6 +196,8 @@ def direct_submit_account(
     recovery_email: Optional[str] = None,
     secret_key_2fa: Optional[str] = None,
     assigned_at: Optional[str] = None,
+    recovery_verified: bool = False,
+    verification_message_id: Optional[str] = None,
 ) -> dict:
     body = SubmissionCreate(
         telegram_id=telegram_id,
@@ -154,6 +207,8 @@ def direct_submit_account(
         recovery_email=recovery_email,
         secret_key_2fa=secret_key_2fa,
         assigned_at=assigned_at,
+        recovery_verified=recovery_verified,
+        verification_message_id=verification_message_id,
     )
     return _to_dict(_run_with_db(lambda db: bot_routes.submit_account(body, db=db)))
 

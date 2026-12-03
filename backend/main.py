@@ -191,13 +191,26 @@ app.include_router(admin.router)
 app.include_router(owner.router)
 
 
+# Pre-encoded health payload (zero per-request JSON serialization, zero DB/network overhead)
+_HEALTH_PAYLOAD = {"status": "ok", "service": "gmail-bot-system"}
+_HEALTH_JSON_BYTES = dumps_bytes(_HEALTH_PAYLOAD)
+_HEALTH_HEADERS = {"Cache-Control": "no-store"}
+
+
 @app.api_route("/", methods=["GET", "HEAD"])
 @app.api_route("/health", methods=["GET", "HEAD"])
 @app.api_route("/ping", methods=["GET", "HEAD"])
-async def health_check():
-    """Lightweight, non-blocking health/ping endpoint for Render, Cron-job.org, and UptimeRobot.
-    Does not touch the database pool or block the Telegram bot event loop."""
-    return {"status": "ok"}
+async def health_check(request: Request):
+    """Ultra-lightweight, non-blocking health/ping endpoint for Render, UptimeRobot, and Cron-job.org.
+    Returns immediate 200 OK without touching the database pool or blocking the Telegram bot event loop."""
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/json", headers=_HEALTH_HEADERS)
+    return Response(
+        content=_HEALTH_JSON_BYTES,
+        status_code=200,
+        media_type="application/json",
+        headers=_HEALTH_HEADERS,
+    )
 
 
 @app.get("/health/db")
@@ -251,3 +264,14 @@ async def global_exception_handler(request: Request, exc: Exception):
         status_code=500,
         content={"detail": f"Internal server error: {str(exc)}"},
     )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
+    try:
+        port = int((os.getenv("PORT") or "8000").strip() or "8000")
+    except ValueError:
+        port = 8000
+    uvicorn.run("backend.main:app", host=host, port=port)

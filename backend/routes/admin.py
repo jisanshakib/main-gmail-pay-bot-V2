@@ -21,6 +21,7 @@ from ..cache import (
     set_cached_settings,
 )
 from ..database import ensure_gmail_schema, get_core_db, get_gmail_db
+from ..imap_verifier import mask_app_password, validate_app_password
 from ..models import (
     AdminLogin,
     BotSettingsBulkUpdate,
@@ -29,6 +30,7 @@ from ..models import (
     GmailPoolBulkUpload,
     GmailPoolResponse,
     MessageResponse,
+    RecoveryEmailAppPasswordUpdate,
     RecoveryEmailBulkUpload,
     RecoveryEmailResponse,
     RecoveryEmailToggle,
@@ -42,6 +44,7 @@ from ..models import (
 )
 from ..notifier import (
     notify_ban_status,
+    notify_referral_bonus,
     notify_submission_approved,
     notify_submission_rejected,
     notify_withdrawal_approved,
@@ -51,6 +54,28 @@ from ..notifier import (
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 DEFAULT_STRIKE_LIMIT = 5
+DEFAULT_REF_BONUS = 0.10
+
+
+def _get_ref_bonus(conn) -> float:
+    """Read active referral bonus (USD) from short-TTL settings cache or DB (default $0.10)."""
+    try:
+        cached = get_cached_settings()
+        if cached and cached.get("ref_bonus") not in (None, ""):
+            val = float(str(cached["ref_bonus"]).strip())
+            if val >= 0:
+                return val
+    except Exception:
+        pass
+    try:
+        row = conn.execute("SELECT key_value FROM bot_settings WHERE key_name = 'ref_bonus'").fetchone()
+        if row and row[0] is not None and str(row[0]).strip() != "":
+            val = float(str(row[0]).strip())
+            if val >= 0:
+                return val
+    except Exception:
+        pass
+    return DEFAULT_REF_BONUS
 
 
 def _get_strike_limit(conn) -> int:
@@ -159,18 +184,21 @@ def list_submissions(
     where_clauses = ["1=1"]
     params: list = []
     if sub_type and sub_type != "all":
-        where_clauses.append("LOWER(COALESCE(submission_type, 'normal')) = ?")
+        where_clauses.append("LOWER(COALESCE(s.submission_type, 'normal')) = ?")
         params.append(sub_type)
     if sub_status and sub_status != "all":
-        where_clauses.append("LOWER(COALESCE(status, 'pending')) = ?")
+        where_clauses.append("LOWER(COALESCE(s.status, 'pending')) = ?")
         params.append(sub_status)
 
     where_sql = " AND ".join(where_clauses)
     query = (
-        "SELECT id, telegram_id, submission_type, email, password, "
-        "recovery_email, secret_key_2fa, status, exported, submitted_at "
-        f"FROM submissions WHERE {where_sql} "
-        "ORDER BY COALESCE(submitted_at, '') DESC, id DESC"
+        "SELECT s.id, s.telegram_id, u.username, s.submission_type, s.email, s.password, "
+        "s.recovery_email, s.secret_key_2fa, s.status, s.exported, s.submitted_at, "
+        "COALESCE(s.recovery_verified, 0), s.recovery_verified_at, COALESCE(s.verification_status, 'unverified') "
+        "FROM submissions s "
+        "LEFT JOIN users u ON u.telegram_id = s.telegram_id "
+        f"WHERE {where_sql} "
+        "ORDER BY COALESCE(s.submitted_at, '') DESC, s.id DESC"
     )
 
     try:
@@ -181,24 +209,29 @@ def list_submissions(
                 SubmissionResponse(
                     id=_safe_int(r[0]),
                     telegram_id=_safe_int(r[1]),
-                    submission_type=_safe_str(r[2], "normal"),
-                    email=_safe_str(r[3], ""),
-                    password=_safe_str(r[4], ""),
-                    recovery_email=_safe_opt_str(r[5]),
-                    secret_key_2fa=_safe_opt_str(r[6]),
-                    status=_safe_str(r[7], "pending"),
-                    exported=bool(r[8]) if r[8] is not None else False,
-                    submitted_at=_safe_opt_str(r[9]),
+                    username=_safe_opt_str(r[2]),
+                    submission_type=_safe_str(r[3], "normal"),
+                    email=_safe_str(r[4], ""),
+                    password=_safe_str(r[5], ""),
+                    recovery_email=_safe_opt_str(r[6]),
+                    secret_key_2fa=_safe_opt_str(r[7]),
+                    status=_safe_str(r[8], "pending"),
+                    exported=bool(r[9]) if r[9] is not None else False,
+                    submitted_at=_safe_opt_str(r[10]),
+                    recovery_verified=bool(r[11]) if r[11] is not None else False,
+                    recovery_verified_at=_safe_opt_str(r[12]),
+                    verification_status=_safe_str(r[13], "unverified"),
                 )
             )
         return results
     except Exception:
         gmail.rollback()
         # Fallback query in case a legacy table somehow lacks optional columns
+        fallback_where = where_sql.replace("s.", "")
         fallback_query = (
             "SELECT id, telegram_id, submission_type, email, password, "
             "secret_key_2fa, status, submitted_at "
-            f"FROM submissions WHERE {where_sql} "
+            f"FROM submissions WHERE {fallback_where} "
             "ORDER BY COALESCE(submitted_at, '') DESC, id DESC"
         )
         rows = _exec(gmail, fallback_query, params).fetchall() or []
@@ -206,6 +239,7 @@ def list_submissions(
             SubmissionResponse(
                 id=_safe_int(r[0]),
                 telegram_id=_safe_int(r[1]),
+                username=None,
                 submission_type=_safe_str(r[2], "normal"),
                 email=_safe_str(r[3], ""),
                 password=_safe_str(r[4], ""),
@@ -247,20 +281,64 @@ def approve_submission(
     gmail.commit()
 
     tg_id = _safe_int(telegram_id)
-    core.execute(
+    bal_row = core.execute(
         """UPDATE users SET
             main_balance = COALESCE(main_balance, 0) + ?,
             pending_balance = CASE WHEN COALESCE(pending_balance, 0) >= ? THEN COALESCE(pending_balance, 0) - ? ELSE 0 END,
             total_completed_gmails = COALESCE(total_completed_gmails, 0) + 1,
             total_strikes = 0
-        WHERE telegram_id = ?""",
+        WHERE telegram_id = ?
+        RETURNING main_balance""",
         [rate, rate, rate, tg_id],
-    )
+    ).fetchone()
     core.commit()
     invalidate_user_cache(tg_id)
 
-    bal_row = core.execute("SELECT main_balance FROM users WHERE telegram_id = ?", [tg_id]).fetchone()
     new_balance = _safe_float(bal_row[0], 0.0) if bal_row else None
+
+    # Atomic, idempotent one-time referral reward on the referred user's FIRST approved submission
+    try:
+        ref_claim = core.execute(
+            """UPDATE users
+               SET referral_rewarded = 1
+               WHERE telegram_id = ?
+                 AND referred_by IS NOT NULL
+                 AND referred_by != telegram_id
+                 AND COALESCE(referral_rewarded, 0) = 0
+               RETURNING referred_by""",
+            [tg_id],
+        ).fetchone()
+        if ref_claim and ref_claim[0] is not None:
+            referrer_id = _safe_int(ref_claim[0])
+            ref_bonus = _get_ref_bonus(core)
+            if referrer_id > 0 and referrer_id != tg_id:
+                ref_upd = core.execute(
+                    """UPDATE users
+                       SET main_balance = COALESCE(main_balance, 0) + ?,
+                           qualified_referrals = COALESCE(qualified_referrals, 0) + 1,
+                           referral_earnings = COALESCE(referral_earnings, 0) + ?
+                       WHERE telegram_id = ? AND COALESCE(is_banned, 0) = 0
+                       RETURNING main_balance""",
+                    [ref_bonus, ref_bonus, referrer_id],
+                ).fetchone()
+                core.commit()
+                invalidate_user_cache(referrer_id)
+                if ref_upd is not None and ref_bonus > 0:
+                    ref_new_balance = _safe_float(ref_upd[0], 0.0)
+                    background_tasks.add_task(
+                        notify_referral_bonus,
+                        referrer_id,
+                        tg_id,
+                        ref_bonus,
+                        ref_new_balance,
+                    )
+            else:
+                core.commit()
+    except Exception:
+        try:
+            core.rollback()
+        except Exception:
+            pass
 
     background_tasks.add_task(
         notify_submission_approved,
@@ -465,7 +543,8 @@ def list_users(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)
     ensure_gmail_schema(db)
     rows = db.execute(
         "SELECT telegram_id, username, full_name, main_balance, pending_balance, "
-        "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
+        "total_completed_gmails, total_strikes, is_banned, block_until, created_at, "
+        "referred_by, referral_count, qualified_referrals, referral_earnings "
         "FROM users ORDER BY COALESCE(created_at, '') DESC"
     ).fetchall() or []
     return [
@@ -480,6 +559,10 @@ def list_users(admin: dict = Depends(get_current_admin), db=Depends(get_core_db)
             is_banned=bool(r[7]),
             block_until=_safe_opt_str(r[8]),
             created_at=_safe_opt_str(r[9]),
+            referred_by=_safe_int(r[10]) if r[10] is not None else None,
+            referral_count=_safe_int(r[11]),
+            qualified_referrals=_safe_int(r[12]),
+            referral_earnings=_safe_float(r[13]),
         )
         for r in rows
     ]
@@ -513,6 +596,22 @@ def ban_user(
 
 # ── Persistent Recovery Emails ───────────────────────────────────────────────
 
+def _recovery_row_to_response(r) -> RecoveryEmailResponse:
+    raw_pw = _safe_opt_str(r[6]) if len(r) > 6 else None
+    masked = mask_app_password(raw_pw)
+    return RecoveryEmailResponse(
+        id=_safe_int(r[0]),
+        email=_safe_str(r[1]),
+        is_active=bool(1 if r[2] is None else r[2]),
+        usage_count=_safe_int(r[3]),
+        last_used_at=_safe_opt_str(r[4]),
+        created_at=_safe_opt_str(r[5]),
+        has_app_password=bool(masked),
+        app_password_masked=masked,
+        is_assigned=_safe_int(r[3]) > 0,
+    )
+
+
 @router.get("/recovery-emails", response_model=list[RecoveryEmailResponse])
 def list_recovery_emails(
     active: Optional[bool] = Query(None),
@@ -520,10 +619,10 @@ def list_recovery_emails(
     admin: dict = Depends(get_current_admin),
     db=Depends(get_gmail_db),
 ):
-    """List persistently stored recovery Gmail addresses."""
+    """List persistently stored recovery Gmail addresses (App Passwords are always masked)."""
     ensure_gmail_schema(db)
 
-    query = "SELECT id, email, is_active, usage_count, last_used_at, created_at FROM recovery_emails WHERE 1=1"
+    query = "SELECT id, email, is_active, usage_count, last_used_at, created_at, app_password FROM recovery_emails WHERE 1=1"
     params: list = []
 
     if active is not None:
@@ -538,18 +637,7 @@ def list_recovery_emails(
 
     query += " ORDER BY id DESC"
     rows = _exec(db, query, params).fetchall() or []
-    return [
-        RecoveryEmailResponse(
-            id=_safe_int(r[0]),
-            email=_safe_str(r[1]),
-            is_active=bool(1 if r[2] is None else r[2]),
-            usage_count=_safe_int(r[3]),
-            last_used_at=_safe_opt_str(r[4]),
-            created_at=_safe_opt_str(r[5]),
-            is_assigned=_safe_int(r[3]) > 0,
-        )
-        for r in rows
-    ]
+    return [_recovery_row_to_response(r) for r in rows]
 
 
 @router.post("/recovery-emails/upload", response_model=MessageResponse)
@@ -558,7 +646,7 @@ def upload_recovery_emails(
     admin: dict = Depends(get_current_admin),
     db=Depends(get_gmail_db),
 ):
-    """Add or bulk-upload persistent recovery Gmail addresses (PostgreSQL-safe ON CONFLICT)."""
+    """Add or bulk-upload persistent recovery Gmail addresses with optional 16-digit App Passwords."""
     ensure_gmail_schema(db)
     now = datetime.now(timezone.utc).isoformat()
     added = 0
@@ -568,16 +656,29 @@ def upload_recovery_emails(
         if not email or "@" not in email:
             skipped += 1
             continue
+        clean_pw: Optional[str] = None
+        if entry.app_password is not None and str(entry.app_password).strip() != "":
+            try:
+                clean_pw = validate_app_password(entry.app_password) or None
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"{email}: {exc}")
+
         cur = db.execute(
-            "INSERT INTO recovery_emails (email, is_active, usage_count, created_at) "
-            "VALUES (?, 1, 0, ?) ON CONFLICT (email) DO NOTHING",
-            [email, now],
+            "INSERT INTO recovery_emails (email, app_password, is_active, usage_count, created_at) "
+            "VALUES (?, ?, 1, 0, ?) ON CONFLICT (email) DO NOTHING",
+            [email, clean_pw, now],
         )
         if getattr(cur, "rowcount", 0) and cur.rowcount > 0:
             added += 1
         else:
-            # Re-activate if it already existed and was paused
-            db.execute("UPDATE recovery_emails SET is_active = 1 WHERE LOWER(email) = ?", [email])
+            # Re-activate if it already existed and was paused (and update app_password if provided)
+            if clean_pw is not None:
+                db.execute(
+                    "UPDATE recovery_emails SET is_active = 1, app_password = ? WHERE LOWER(email) = ?",
+                    [clean_pw, email],
+                )
+            else:
+                db.execute("UPDATE recovery_emails SET is_active = 1 WHERE LOWER(email) = ?", [email])
             skipped += 1
     db.commit()
     return MessageResponse(message=f"Added {added} recovery email(s), skipped {skipped} duplicate/invalid")
@@ -600,18 +701,41 @@ def toggle_recovery_email(
     db.commit()
 
     updated = db.execute(
-        "SELECT id, email, is_active, usage_count, last_used_at, created_at FROM recovery_emails WHERE id = ?",
+        "SELECT id, email, is_active, usage_count, last_used_at, created_at, app_password FROM recovery_emails WHERE id = ?",
         [email_id],
     ).fetchone()
-    return RecoveryEmailResponse(
-        id=_safe_int(updated[0]),
-        email=_safe_str(updated[1]),
-        is_active=bool(updated[2]),
-        usage_count=_safe_int(updated[3]),
-        last_used_at=_safe_opt_str(updated[4]),
-        created_at=_safe_opt_str(updated[5]),
-        is_assigned=_safe_int(updated[3]) > 0,
+    return _recovery_row_to_response(updated)
+
+
+@router.patch("/recovery-emails/{email_id}/app-password", response_model=RecoveryEmailResponse)
+def update_recovery_app_password(
+    email_id: int,
+    body: RecoveryEmailAppPasswordUpdate,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """Save, update, or clear a recovery email's 16-digit Gmail App Password (returns masked value only)."""
+    ensure_gmail_schema(db)
+    row = db.execute("SELECT id FROM recovery_emails WHERE id = ?", [email_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Recovery email not found")
+
+    try:
+        clean_pw = validate_app_password(body.app_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    db.execute(
+        "UPDATE recovery_emails SET app_password = ? WHERE id = ?",
+        [clean_pw or None, email_id],
     )
+    db.commit()
+
+    updated = db.execute(
+        "SELECT id, email, is_active, usage_count, last_used_at, created_at, app_password FROM recovery_emails WHERE id = ?",
+        [email_id],
+    ).fetchone()
+    return _recovery_row_to_response(updated)
 
 
 @router.delete("/recovery-emails/{email_id}", response_model=MessageResponse)

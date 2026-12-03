@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import os
 from datetime import datetime
 
 from aiogram import Router, F
@@ -26,6 +27,91 @@ from bot.keyboards import balance_reply_keyboard, profile_reply_keyboard
 
 logger = logging.getLogger(__name__)
 router = Router(name="balance")
+
+# Permanently cached bot username (0 extra Telegram API calls per Profile open)
+_cached_bot_username: str | None = None
+_bot_username_lock: asyncio.Lock | None = None
+
+
+async def _get_bot_username(bot) -> str:
+    """Resolve and cache the bot's Telegram username once in memory (safe fallback to '')."""
+    global _cached_bot_username, _bot_username_lock
+    if _cached_bot_username is not None:
+        return _cached_bot_username
+
+    env_name = (os.getenv("BOT_USERNAME") or "").strip().lstrip("@")
+    if env_name:
+        _cached_bot_username = env_name
+        return _cached_bot_username
+
+    if bot is None:
+        return ""
+
+    if _bot_username_lock is None:
+        _bot_username_lock = asyncio.Lock()
+    async with _bot_username_lock:
+        if _cached_bot_username is not None:
+            return _cached_bot_username
+        try:
+            me = await bot.get_me()
+            uname = (getattr(me, "username", "") or "").strip().lstrip("@")
+            if uname:
+                _cached_bot_username = uname
+                return _cached_bot_username
+        except Exception as exc:
+            logger.debug("Could not resolve bot username for referral link: %s", exc)
+    return ""
+
+
+def _parse_ref_bonus(bot_settings: dict) -> float:
+    raw = bot_settings.get("ref_bonus") if isinstance(bot_settings, dict) else None
+    try:
+        if raw is not None and str(raw).strip() != "":
+            val = float(str(raw).strip())
+            if val >= 0:
+                return val
+    except (ValueError, TypeError):
+        pass
+    return 0.10
+
+
+def _format_referral_section(
+    tg_id: int,
+    data: dict,
+    bot_settings: dict,
+    bot_username: str,
+    lang: str,
+) -> str:
+    """Format the user's personal referral link, counts, earnings, and active ref_bonus rule."""
+    total_refs = int(data.get("referral_count") or 0)
+    qualified_refs = int(data.get("qualified_referrals") or 0)
+    ref_earnings = float(data.get("referral_earnings") or 0.0)
+    rate = parse_bdt_rate(bot_settings)
+    ref_bonus = _parse_ref_bonus(bot_settings)
+
+    earnings_str = format_usd_bdt(ref_earnings, rate)
+    bonus_str = format_usd_bdt(ref_bonus, rate)
+    if bot_username:
+        ref_link = f"https://t.me/{html.escape(bot_username)}?start=ref_{tg_id}"
+        link_line_en = f"🔗 <b>Your Link:</b> <code>{ref_link}</code>"
+        link_line_bn = f"🔗 <b>আপনার লিংক:</b> <code>{ref_link}</code>"
+    else:
+        link_line_en = f"🔗 <b>Referral Code:</b> <code>ref_{tg_id}</code>"
+        link_line_bn = f"🔗 <b>রেফারেল কোড:</b> <code>ref_{tg_id}</code>"
+
+    return tr(
+        lang,
+        "\n\n🤝 <b>Referral Program</b>\n"
+        f"{link_line_en}\n"
+        f"👥 <b>Total Referrals:</b> {total_refs}  |  ✅ <b>Qualified:</b> {qualified_refs}\n"
+        f"💸 <b>Referral Earnings:</b> <b>{earnings_str}</b>\n"
+        f"🎁 <i>Earn {bonus_str} when a referred friend completes their 1st approved Gmail.</i>",
+        "\n\n🤝 <b>রেফারেল প্রোগ্রাম</b>\n"
+        f"{link_line_bn}\n"
+        f"👥 <b>মোট রেফার:</b> {total_refs}  |  ✅ <b>সফল রেফার:</b> {qualified_refs}\n"
+        f"💸 <b>রেফারেল আয়:</b> <b>{earnings_str}</b>\n"
+        f"🎁 <i>আপনার রেফারে নতুন কেউ ১ম জিমেইল অনুমোদন পেলেই পাবেন {bonus_str} বোনাস।</i>",
+    )
 
 
 def _status_badge(status: str, lang: str) -> str:
@@ -280,7 +366,10 @@ async def btn_profile(
             )
 
     lang_display = "🇧🇩 বাংলা" if lang == "bn" else "🇬🇧 English"
-    history_block = _format_last_7_days_section(recent_subs, lang)
+    effective_settings = settings_res if isinstance(settings_res, dict) else {}
+    bot_username = await _get_bot_username(message.bot)
+    referral_block = _format_referral_section(tg_id, data, effective_settings, bot_username, lang)
+    history_block = _format_last_7_days_section(recent_subs, lang, max_chars=2300)
 
     text = tr(
         lang,
@@ -290,6 +379,7 @@ async def btn_profile(
         f"✅ <b>Completed Tasks:</b> {total_completed}\n"
         f"{strike_line}\n"
         f"📅 <b>Account Age:</b> {age_str}"
+        f"{referral_block}"
         f"{history_block}",
         "👤 <b>আপনার প্রোফাইল</b>\n\n"
         f"🏷 <b>ইউজারনেম:</b> @{username}\n"
@@ -297,6 +387,12 @@ async def btn_profile(
         f"✅ <b>সম্পন্ন কাজ:</b> {total_completed}\n"
         f"{strike_line}\n"
         f"📅 <b>অ্যাকাউন্টের বয়স:</b> {age_str}"
+        f"{referral_block}"
         f"{history_block}",
     )
-    await message.answer(text, parse_mode="HTML", reply_markup=profile_reply_keyboard(lang))
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=profile_reply_keyboard(lang),
+        disable_web_page_preview=True,
+    )

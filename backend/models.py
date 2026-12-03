@@ -13,6 +13,7 @@ class UserRegister(BaseModel):
     telegram_id: int
     username: Optional[str] = None
     full_name: Optional[str] = None
+    referred_by: Optional[int] = None
 
 
 class UserResponse(BaseModel):
@@ -26,6 +27,10 @@ class UserResponse(BaseModel):
     total_strikes: int = 0
     is_banned: bool = False
     block_until: Optional[str] = None
+    referred_by: Optional[int] = None
+    referral_count: int = 0
+    qualified_referrals: int = 0
+    referral_earnings: float = 0.0
     created_at: Optional[str] = None
 
 
@@ -113,6 +118,8 @@ class SubmissionCreate(BaseModel):
     recovery_email: Optional[str] = None
     secret_key_2fa: Optional[str] = None
     assigned_at: Optional[str] = None
+    recovery_verified: bool = False
+    verification_message_id: Optional[str] = None
 
 
 class SubmissionAction(BaseModel):
@@ -122,6 +129,7 @@ class SubmissionAction(BaseModel):
 class SubmissionResponse(BaseModel):
     id: int
     telegram_id: int
+    username: Optional[str] = None
     submission_type: str = "normal"
     email: str = ""
     password: str = ""
@@ -129,7 +137,33 @@ class SubmissionResponse(BaseModel):
     secret_key_2fa: Optional[str] = None
     status: str = "pending"
     exported: bool = False
+    recovery_verified: bool = False
+    recovery_verified_at: Optional[str] = None
+    verification_status: str = "unverified"
     submitted_at: Optional[str] = None
+
+
+class RecoveryVerifyCheckRequest(BaseModel):
+    telegram_id: int
+    email: str
+    recovery_email: str
+    assigned_at: Optional[str] = None
+
+
+class RecoveryVerifyCheckResponse(BaseModel):
+    status: str  # "matched" | "not_found" | "no_app_password" | "imap_error"
+    message_id: Optional[str] = None
+    match_kind: Optional[str] = None
+    detail: Optional[str] = None
+
+
+class RecoverySessionRecordRequest(BaseModel):
+    telegram_id: int
+    email: str
+    recovery_email: str
+    attempt_count: int = 1
+    status: str  # "warning_sent" | "cancelled" | "verified"
+    message_id: Optional[str] = None
 
 
 class UserSubmissionHistoryItem(BaseModel):
@@ -144,6 +178,7 @@ class UserSubmissionHistoryItem(BaseModel):
 
 class RecoveryEmailEntry(BaseModel):
     email: str
+    app_password: Optional[str] = None
 
 
 class RecoveryEmailBulkUpload(BaseModel):
@@ -154,6 +189,10 @@ class RecoveryEmailToggle(BaseModel):
     is_active: bool
 
 
+class RecoveryEmailAppPasswordUpdate(BaseModel):
+    app_password: str = ""
+
+
 class RecoveryEmailResponse(BaseModel):
     id: int
     email: str
@@ -161,6 +200,8 @@ class RecoveryEmailResponse(BaseModel):
     usage_count: int = 0
     last_used_at: Optional[str] = None
     created_at: Optional[str] = None
+    has_app_password: bool = False
+    app_password_masked: Optional[str] = None
     # Legacy compatibility field
     is_assigned: bool = False
 

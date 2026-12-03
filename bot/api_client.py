@@ -171,14 +171,21 @@ class APIClient:
 
     # -- public API methods ---------------------------------------------------
 
-    async def register_user(self, telegram_id: int, username: str | None, full_name: str | None = None) -> dict:
-        """Register or update a user on /start (including Telegram display name)."""
+    async def register_user(
+        self,
+        telegram_id: int,
+        username: str | None,
+        full_name: str | None = None,
+        referred_by: int | None = None,
+    ) -> dict:
+        """Register or update a user on /start (including Telegram display name and optional referrer)."""
         if self._direct_dispatch and self._bridge is not None:
             return await asyncio.to_thread(
                 self._bridge.direct_register_user,
                 telegram_id,
                 username or "",
                 full_name.strip() if full_name else None,
+                referred_by,
             )
         payload: dict[str, Any] = {
             "telegram_id": telegram_id,
@@ -186,6 +193,8 @@ class APIClient:
         }
         if full_name:
             payload["full_name"] = full_name.strip()
+        if referred_by is not None:
+            payload["referred_by"] = int(referred_by)
         return await self._request(
             "POST",
             "/api/bot/register-user",
@@ -313,6 +322,62 @@ class APIClient:
             return await asyncio.to_thread(self._bridge.direct_assign_task, telegram_id)
         return await self._request("GET", f"/api/bot/assign-task/{telegram_id}")
 
+    async def verify_recovery_check(
+        self,
+        telegram_id: int,
+        email: str,
+        recovery_email: str,
+        assigned_at: str | None = None,
+    ) -> dict:
+        """Run a single non-blocking backend IMAP recovery inbox check (App Password never leaves backend)."""
+        if self._direct_dispatch and self._bridge is not None:
+            return await asyncio.to_thread(
+                self._bridge.direct_verify_recovery_check,
+                telegram_id,
+                email,
+                recovery_email,
+                assigned_at,
+            )
+        payload: dict[str, Any] = {
+            "telegram_id": telegram_id,
+            "email": email,
+            "recovery_email": recovery_email,
+        }
+        if assigned_at:
+            payload["assigned_at"] = assigned_at
+        return await self._request("POST", "/api/bot/verify-recovery-check", json=payload)
+
+    async def record_verification_session(
+        self,
+        telegram_id: int,
+        email: str,
+        recovery_email: str,
+        attempt_count: int,
+        status: str,
+        message_id: str | None = None,
+    ) -> dict:
+        """Record warning_sent / cancelled / verified session outcome on backend."""
+        if self._direct_dispatch and self._bridge is not None:
+            return await asyncio.to_thread(
+                self._bridge.direct_record_verification_session,
+                telegram_id,
+                email,
+                recovery_email,
+                attempt_count,
+                status,
+                message_id,
+            )
+        payload: dict[str, Any] = {
+            "telegram_id": telegram_id,
+            "email": email,
+            "recovery_email": recovery_email,
+            "attempt_count": attempt_count,
+            "status": status,
+        }
+        if message_id:
+            payload["message_id"] = message_id
+        return await self._request("POST", "/api/bot/record-verification-session", json=payload)
+
     async def submit_account(
         self,
         telegram_id: int,
@@ -322,6 +387,8 @@ class APIClient:
         recovery_email: str | None = None,
         secret_key_2fa: str | None = None,
         assigned_at: str | None = None,
+        recovery_verified: bool = False,
+        verification_message_id: str | None = None,
     ) -> dict:
         """Submit a completed account (normal or 2fa)."""
         if self._direct_dispatch and self._bridge is not None:
@@ -334,12 +401,15 @@ class APIClient:
                 recovery_email,
                 secret_key_2fa,
                 assigned_at,
+                recovery_verified,
+                verification_message_id,
             )
         payload: dict[str, Any] = {
             "telegram_id": telegram_id,
             "submission_type": submission_type,
             "email": email,
             "password": password,
+            "recovery_verified": bool(recovery_verified),
         }
         if recovery_email:
             payload["recovery_email"] = recovery_email
@@ -347,6 +417,8 @@ class APIClient:
             payload["secret_key_2fa"] = secret_key_2fa
         if assigned_at:
             payload["assigned_at"] = assigned_at
+        if verification_message_id:
+            payload["verification_message_id"] = verification_message_id
         return await self._request("POST", "/api/bot/submit", json=payload)
 
     async def request_withdrawal(

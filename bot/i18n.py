@@ -202,6 +202,10 @@ BTN_TASK_EDIT_2FA = {
     "✏️ Change 2FA Key",
     "✏️ 2FA কী পরিবর্তন করুন",
 }
+BTN_TASK_RETRY_RECOVERY = {
+    "🔄 Retry Verification",
+    "🔄 আবার যাচাই করুন",
+}
 BTN_TASK_CANCEL = {
     "❌ Cancel",
     "❌ বাতিল",

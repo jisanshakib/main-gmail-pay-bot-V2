@@ -29,10 +29,14 @@ from ..cache import (
     set_persistent_welcome_payload,
 )
 from ..database import ensure_gmail_schema, get_core_db, get_db, get_gmail_db
+from ..imap_verifier import check_recovery_inbox_once, normalize_app_password
 from ..models import (
     AssignTaskResponse,
     BalanceResponse,
     MessageResponse,
+    RecoverySessionRecordRequest,
+    RecoveryVerifyCheckRequest,
+    RecoveryVerifyCheckResponse,
     SubmissionCreate,
     UserLanguageUpdate,
     UserRegister,
@@ -194,26 +198,7 @@ def _generate_gmail_credentials(gmail_db) -> tuple[str, str, str, str]:
     return first.capitalize(), last.capitalize(), f"{local_part}@gmail.com", _generate_password()
 
 
-@router.post("/register-user", response_model=UserResponse)
-def register_user(user: UserRegister, db=Depends(get_core_db)):
-    """Register a new user or update username/full_name in a single atomic RETURNING query."""
-    ensure_gmail_schema(db)
-    now = datetime.now(timezone.utc).isoformat()
-    full_name = (user.full_name or "").strip() or None
-    row = db.execute(
-        """
-        INSERT INTO users (telegram_id, username, full_name, created_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(telegram_id) DO UPDATE SET
-            username = excluded.username,
-            full_name = COALESCE(NULLIF(excluded.full_name, ''), users.full_name)
-        RETURNING telegram_id, username, full_name, language, main_balance, pending_balance,
-                  total_completed_gmails, total_strikes, is_banned, block_until, created_at
-        """,
-        [user.telegram_id, user.username, full_name, now],
-    ).fetchone()
-    db.commit()
-    invalidate_user_cache(user.telegram_id)
+def _user_row_to_response(row) -> UserResponse:
     return UserResponse(
         telegram_id=int(row[0]),
         username=row[1],
@@ -226,7 +211,73 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
         is_banned=bool(row[8]),
         block_until=row[9],
         created_at=row[10],
+        referred_by=int(row[11]) if row[11] is not None else None,
+        referral_count=int(row[12] or 0),
+        qualified_referrals=int(row[13] or 0),
+        referral_earnings=_safe_float(row[14]),
     )
+
+
+@router.post("/register-user", response_model=UserResponse)
+def register_user(user: UserRegister, db=Depends(get_core_db)):
+    """Register a new user or update username/full_name in a single atomic RETURNING query.
+    Safely attributes referral_by ONLY for brand-new users with a valid, non-banned referrer."""
+    ensure_gmail_schema(db)
+    now = datetime.now(timezone.utc).isoformat()
+    full_name = (user.full_name or "").strip() or None
+
+    # Fast, isolated, new-user-only referral attribution (zero extra queries when referred_by is absent)
+    if user.referred_by is not None:
+        try:
+            candidate_ref = int(user.referred_by)
+        except (ValueError, TypeError):
+            candidate_ref = 0
+        if candidate_ref > 0 and candidate_ref != user.telegram_id:
+            try:
+                inserted = db.execute(
+                    """
+                    INSERT INTO users (telegram_id, username, full_name, referred_by, created_at)
+                    SELECT ?, ?, ?, r.telegram_id, ?
+                    FROM users r
+                    WHERE r.telegram_id = ? AND COALESCE(r.is_banned, 0) = 0
+                    ON CONFLICT(telegram_id) DO NOTHING
+                    RETURNING telegram_id, username, full_name, language, main_balance, pending_balance,
+                              total_completed_gmails, total_strikes, is_banned, block_until, created_at,
+                              referred_by, referral_count, qualified_referrals, referral_earnings
+                    """,
+                    [user.telegram_id, user.username, full_name, now, candidate_ref],
+                ).fetchone()
+                if inserted is not None:
+                    db.execute(
+                        "UPDATE users SET referral_count = COALESCE(referral_count, 0) + 1 WHERE telegram_id = ?",
+                        [candidate_ref],
+                    )
+                    db.commit()
+                    invalidate_user_cache(user.telegram_id)
+                    invalidate_user_cache(candidate_ref)
+                    return _user_row_to_response(inserted)
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+
+    row = db.execute(
+        """
+        INSERT INTO users (telegram_id, username, full_name, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(telegram_id) DO UPDATE SET
+            username = excluded.username,
+            full_name = COALESCE(NULLIF(excluded.full_name, ''), users.full_name)
+        RETURNING telegram_id, username, full_name, language, main_balance, pending_balance,
+                  total_completed_gmails, total_strikes, is_banned, block_until, created_at,
+                  referred_by, referral_count, qualified_referrals, referral_earnings
+        """,
+        [user.telegram_id, user.username, full_name, now],
+    ).fetchone()
+    db.commit()
+    invalidate_user_cache(user.telegram_id)
+    return _user_row_to_response(row)
 
 
 @router.get("/user-language/{telegram_id}")
@@ -258,7 +309,8 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
         VALUES (?, ?, ?)
         ON CONFLICT(telegram_id) DO UPDATE SET language = excluded.language
         RETURNING telegram_id, username, full_name, language, main_balance, pending_balance,
-                  total_completed_gmails, total_strikes, is_banned, block_until, created_at
+                  total_completed_gmails, total_strikes, is_banned, block_until, created_at,
+                  referred_by, referral_count, qualified_referrals, referral_earnings
         """,
         [telegram_id, lang, now],
     ).fetchone()
@@ -267,19 +319,7 @@ def set_user_language(telegram_id: int, body: UserLanguageUpdate, db=Depends(get
     invalidate_user_cache(telegram_id)
     set_cached_user_lang(telegram_id, lang)
 
-    return UserResponse(
-        telegram_id=int(row[0]),
-        username=row[1],
-        full_name=row[2],
-        language=row[3],
-        main_balance=_safe_float(row[4]),
-        pending_balance=_safe_float(row[5]),
-        total_completed_gmails=int(row[6] or 0),
-        total_strikes=int(row[7] or 0),
-        is_banned=bool(row[8]),
-        block_until=row[9],
-        created_at=row[10],
-    )
+    return _user_row_to_response(row)
 
 
 @router.get("/settings")
@@ -433,6 +473,102 @@ def assign_task(telegram_id: int, db=Depends(get_db)):
     )
 
 
+@router.post("/verify-recovery-check", response_model=RecoveryVerifyCheckResponse)
+def verify_recovery_check(
+    req: RecoveryVerifyCheckRequest,
+    db=Depends(get_db),
+    *,
+    imap_factory=None,
+):
+    """Run one non-blocking IMAP check on the assigned recovery email inbox (App Password never leaves backend).
+    Atomically claims the matched Message-ID in verified_recovery_messages for anti-reuse protection."""
+    ensure_gmail_schema(db)
+    rec_email = (req.recovery_email or "").strip().lower()
+    sub_email = (req.email or "").strip().lower()
+    if not rec_email or not sub_email:
+        return RecoveryVerifyCheckResponse(status="not_found", detail="Missing email or recovery_email")
+
+    rec_row = db.execute(
+        "SELECT app_password FROM recovery_emails WHERE LOWER(email) = ?",
+        [rec_email],
+    ).fetchone()
+    app_pw = normalize_app_password(rec_row[0] if rec_row else None)
+    if not app_pw:
+        return RecoveryVerifyCheckResponse(status="no_app_password")
+
+    # Fetch already-claimed Message-IDs for this recovery inbox so we skip reused notifications
+    used_rows = db.execute(
+        "SELECT message_id FROM verified_recovery_messages WHERE LOWER(recovery_email) = ?",
+        [rec_email],
+    ).fetchall() or []
+    used_ids = {str(r[0]).strip().lower() for r in used_rows if r and r[0]}
+
+    since_dt = _parse_utc_timestamp(req.assigned_at) if req.assigned_at else None
+    result = check_recovery_inbox_once(
+        rec_email,
+        app_pw,
+        sub_email,
+        since_dt=since_dt,
+        used_message_ids=used_ids,
+        imap_factory=imap_factory,
+    )
+
+    if result.get("status") != "matched":
+        return RecoveryVerifyCheckResponse(
+            status=str(result.get("status") or "not_found"),
+            detail=result.get("detail"),
+        )
+
+    msg_id = str(result.get("message_id") or "").strip().lower()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    claimed = db.execute(
+        """
+        INSERT INTO verified_recovery_messages (message_id, recovery_email, submitted_email, telegram_id, verified_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(message_id) DO NOTHING
+        RETURNING message_id
+        """,
+        [msg_id, rec_email, sub_email, int(req.telegram_id), now_iso],
+    ).fetchone()
+    db.commit()
+
+    if not claimed:
+        # Another concurrent submission claimed this exact Message-ID first — never allow reuse!
+        return RecoveryVerifyCheckResponse(status="not_found", detail="Notification Message-ID already used")
+
+    return RecoveryVerifyCheckResponse(
+        status="matched",
+        message_id=msg_id,
+        match_kind=result.get("match_kind"),
+    )
+
+
+@router.post("/record-verification-session", response_model=MessageResponse)
+def record_verification_session(req: RecoverySessionRecordRequest, db=Depends(get_db)):
+    """Record 1st-attempt warning or 2nd-attempt session cancellation cleanly for audit without touching submissions/balances."""
+    ensure_gmail_schema(db)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db.execute(
+        """
+        INSERT INTO recovery_verification_sessions (
+            telegram_id, email, recovery_email, attempt_count, status, message_id, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            int(req.telegram_id),
+            (req.email or "").strip().lower(),
+            (req.recovery_email or "").strip().lower(),
+            max(0, int(req.attempt_count or 0)),
+            (req.status or "unknown").strip().lower(),
+            (req.message_id or "").strip().lower() or None,
+            now_iso,
+        ],
+    )
+    db.commit()
+    return MessageResponse(message="Verification session recorded")
+
+
 @router.post("/submit", response_model=MessageResponse)
 def submit_account(submission: SubmissionCreate, db=Depends(get_db)):
     """Submit a completed gmail account (normal or 2fa) with minimal DB round-trips in one atomic transaction."""
@@ -513,17 +649,49 @@ def submit_account(submission: SubmissionCreate, db=Depends(get_db)):
     rate_key = "normal_rate" if sub_type == "normal" else "two_fa_rate"
     rate = _get_cached_setting_float(db, rate_key, 0.0)
 
-    # Insert submission + credit pending_balance in ONE atomic transaction
+    # Server-side validation of IMAP recovery verification claim (prevents forged badges; NEVER auto-approves!)
+    verified_flag = 0
+    verified_at: str | None = None
+    verified_msg_id: str | None = None
+    verification_status = "unverified"
+    candidate_msg_id = (submission.verification_message_id or "").strip().lower()
+    if submission.recovery_verified and candidate_msg_id:
+        vrow = db.execute(
+            "SELECT message_id, verified_at FROM verified_recovery_messages "
+            "WHERE message_id = ? AND LOWER(submitted_email) = ? AND telegram_id = ?",
+            [candidate_msg_id, email, int(submission.telegram_id)],
+        ).fetchone()
+        if vrow:
+            verified_flag = 1
+            verified_msg_id = str(vrow[0])
+            verified_at = str(vrow[1] or now)
+            verification_status = "verified"
+
+    # Insert submission (ALWAYS 'pending' for manual admin approval) + credit pending_balance in ONE atomic transaction
     try:
         db.execute(
             """
             INSERT INTO submissions (
                 telegram_id, submission_type, email, password,
-                recovery_email, secret_key_2fa, status, exported, submitted_at
+                recovery_email, secret_key_2fa, status, exported,
+                recovery_verified, recovery_verified_at, verification_message_id, verification_status,
+                submitted_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
             """,
-            [submission.telegram_id, sub_type, email, password, recovery_email, secret_key_2fa, now],
+            [
+                submission.telegram_id,
+                sub_type,
+                email,
+                password,
+                recovery_email,
+                secret_key_2fa,
+                verified_flag,
+                verified_at,
+                verified_msg_id,
+                verification_status,
+                now,
+            ],
         )
         db.execute(
             "UPDATE users SET pending_balance = COALESCE(pending_balance, 0) + ? WHERE telegram_id = ?",
@@ -602,7 +770,8 @@ def get_user_info(telegram_id: int, db=Depends(get_core_db)):
     ensure_gmail_schema(db)
     row = db.execute(
         "SELECT telegram_id, username, full_name, language, main_balance, pending_balance, "
-        "total_completed_gmails, total_strikes, is_banned, block_until, created_at "
+        "total_completed_gmails, total_strikes, is_banned, block_until, created_at, "
+        "referred_by, referral_count, qualified_referrals, referral_earnings "
         "FROM users WHERE telegram_id = ?",
         [telegram_id],
     ).fetchone()
@@ -620,6 +789,10 @@ def get_user_info(telegram_id: int, db=Depends(get_core_db)):
         "is_banned": bool(row[8]),
         "block_until": row[9],
         "created_at": row[10],
+        "referred_by": int(row[11]) if row[11] is not None else None,
+        "referral_count": int(row[12] or 0),
+        "qualified_referrals": int(row[13] or 0),
+        "referral_earnings": _safe_float(row[14], 0.0),
     }
     set_cached_user_profile(telegram_id, payload)
     return UserResponse(**payload)

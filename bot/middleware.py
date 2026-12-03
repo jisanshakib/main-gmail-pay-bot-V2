@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict
 
@@ -15,6 +16,27 @@ from bot.config import settings
 from bot.i18n import cache_user_lang, get_user_lang
 
 logger = logging.getLogger(__name__)
+
+_REF_START_RE = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+ref_(\d+)\b", re.IGNORECASE)
+
+
+def parse_referral_payload(text: str | None, self_telegram_id: int | None = None) -> int | None:
+    """Extract a valid referrer Telegram ID from `/start ref_<id>` deep-link payloads.
+    Returns None for missing, malformed, non-positive, or self-referral payloads."""
+    if not text:
+        return None
+    match = _REF_START_RE.match(text.strip())
+    if not match:
+        return None
+    try:
+        ref_id = int(match.group(1))
+    except (ValueError, TypeError):
+        return None
+    if ref_id <= 0:
+        return None
+    if self_telegram_id is not None and ref_id == int(self_telegram_id):
+        return None
+    return ref_id
 
 
 def is_bot_stopped_value(raw: Any) -> bool:
@@ -273,11 +295,19 @@ class AutoRegisterMiddleware(BaseMiddleware):
         if tg_id is not None and tg_id not in _registered:
             username: str | None = None
             full_name: str = ""
+            referred_by: int | None = None
             if isinstance(event, (Message, CallbackQuery)) and event.from_user:
                 username = event.from_user.username
                 full_name = getattr(event.from_user, "full_name", "") or ""
+            if isinstance(event, Message):
+                referred_by = parse_referral_payload(event.text, tg_id)
             try:
-                user_data = await api.register_user(tg_id, username or "", full_name=full_name)
+                user_data = await api.register_user(
+                    tg_id,
+                    username or "",
+                    full_name=full_name,
+                    referred_by=referred_by,
+                )
                 mark_user_registered(tg_id, username or "", full_name=full_name)
                 if isinstance(user_data, dict):
                     data["registered_user"] = user_data

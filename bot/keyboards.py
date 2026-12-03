@@ -249,6 +249,19 @@ def task_final_confirm_reply_keyboard(lang: str = "en", allow_edit_2fa: bool = F
     )
 
 
+@lru_cache(maxsize=4)
+def task_recovery_retry_reply_keyboard(lang: str = "en") -> ReplyKeyboardMarkup:
+    """Bottom Reply Keyboard after 1st recovery verification warning: Retry or Cancel."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=tr(lang, "🔄 Retry Verification", "🔄 আবার যাচাই করুন"))],
+            [KeyboardButton(text=tr(lang, "❌ Cancel", "❌ বাতিল"))],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
 # ── Legacy inline task keyboards (preserved for backwards-compatible imports) ─
 
 def submission_type_keyboard(lang: str = "en") -> InlineKeyboardMarkup:
