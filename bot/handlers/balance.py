@@ -109,14 +109,14 @@ def _format_referral_section(
         lang,
         "\n\n🤝 <b>Referral Program</b>\n"
         f"{link_line_en}\n"
-        f"👥 <b>Total Referrals:</b> {total_refs}  |  ✅ <b>Qualified:</b> {qualified_refs}\n"
-        f"💸 <b>Referral Earnings:</b> <b>{earnings_str}</b>\n"
-        f"🎁 <i>Earn {bonus_str} when a referred friend completes their 1st approved Gmail.</i>",
+        f"👥 <b>Total Referrals:</b> {total_refs}\n"
+        f"💸 <b>Total Referral Income:</b> <b>{earnings_str}</b>\n"
+        f"🎁 <i>Earn {bonus_str} instantly whenever a new friend joins via your link!</i>",
         "\n\n🤝 <b>রেফারেল প্রোগ্রাম</b>\n"
         f"{link_line_bn}\n"
-        f"👥 <b>মোট রেফার:</b> {total_refs}  |  ✅ <b>সফল রেফার:</b> {qualified_refs}\n"
-        f"💸 <b>রেফারেল আয়:</b> <b>{earnings_str}</b>\n"
-        f"🎁 <i>আপনার রেফারে নতুন কেউ ১ম জিমেইল অনুমোদন পেলেই পাবেন {bonus_str} বোনাস।</i>",
+        f"👥 <b>মোট রেফার (Total Referrals):</b> {total_refs}\n"
+        f"💸 <b>রেফার থেকে মোট আয় (Total Referral Income):</b> <b>{earnings_str}</b>\n"
+        f"🎁 <i>আপনার লিংকে নতুন কেউ জয়েন করলেই সাথে সাথে পাবেন {bonus_str} বোনাস!</i>",
     )
 
 

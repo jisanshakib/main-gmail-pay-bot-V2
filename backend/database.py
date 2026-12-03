@@ -609,13 +609,21 @@ def ensure_gmail_schema(db: DBConnection, force: bool = False) -> None:
 
     # Phase 2: Idempotently add any missing columns on pre-existing tables BEFORE creating indexes
     _ensure_columns(db, "users", {
-        "language": "TEXT",
+        "username": "TEXT",
         "full_name": "TEXT",
+        "language": "TEXT",
+        "main_balance": "DOUBLE PRECISION DEFAULT 0.0" if db.is_postgres else "REAL DEFAULT 0.0",
+        "pending_balance": "DOUBLE PRECISION DEFAULT 0.0" if db.is_postgres else "REAL DEFAULT 0.0",
+        "total_completed_gmails": "INTEGER DEFAULT 0",
+        "total_strikes": "INTEGER DEFAULT 0",
+        "is_banned": "INTEGER DEFAULT 0",
+        "block_until": "TEXT",
         "referred_by": "BIGINT" if db.is_postgres else "INTEGER",
         "referral_rewarded": "INTEGER DEFAULT 0",
         "referral_count": "INTEGER DEFAULT 0",
         "qualified_referrals": "INTEGER DEFAULT 0",
         "referral_earnings": "DOUBLE PRECISION DEFAULT 0.0" if db.is_postgres else "REAL DEFAULT 0.0",
+        "created_at": "TEXT",
     })
     _ensure_columns(db, "submissions", {
         "recovery_email": "TEXT",

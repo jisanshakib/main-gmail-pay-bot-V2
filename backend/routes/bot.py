@@ -8,6 +8,7 @@ import random
 import re
 import secrets
 import string
+import threading
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -30,6 +31,7 @@ from ..cache import (
 )
 from ..database import ensure_gmail_schema, get_core_db, get_db, get_gmail_db
 from ..imap_verifier import check_recovery_inbox_once, normalize_app_password
+from ..notifier import notify_referral_joined
 from ..models import (
     AssignTaskResponse,
     BalanceResponse,
@@ -218,15 +220,93 @@ def _user_row_to_response(row) -> UserResponse:
     )
 
 
+DEFAULT_REF_BONUS_USD = 0.10
+DEFAULT_USD_TO_BDT_RATE = 125.00
+
+
+def _get_referral_reward_config(db) -> tuple[float, float]:
+    """Read (ref_bonus_usd, usd_to_bdt_rate) from short-TTL cache or bot_settings table."""
+    ref_bonus = DEFAULT_REF_BONUS_USD
+    bdt_rate = DEFAULT_USD_TO_BDT_RATE
+    cached = get_cached_settings()
+    if isinstance(cached, dict) and cached:
+        raw_bonus = cached.get("ref_bonus")
+        raw_rate = cached.get("usd_to_bdt_rate")
+        if raw_bonus not in (None, ""):
+            val = _safe_float(raw_bonus, DEFAULT_REF_BONUS_USD)
+            ref_bonus = max(0.0, val)
+        if raw_rate not in (None, ""):
+            val_r = _safe_float(raw_rate, DEFAULT_USD_TO_BDT_RATE)
+            if val_r > 0:
+                bdt_rate = val_r
+        return ref_bonus, bdt_rate
+
+    try:
+        rows = db.execute(
+            "SELECT key_name, key_value FROM bot_settings WHERE key_name IN ('ref_bonus', 'usd_to_bdt_rate')"
+        ).fetchall() or []
+        for k, v in rows:
+            if k == "ref_bonus" and v not in (None, ""):
+                ref_bonus = max(0.0, _safe_float(v, DEFAULT_REF_BONUS_USD))
+            elif k == "usd_to_bdt_rate" and v not in (None, ""):
+                val_r = _safe_float(v, DEFAULT_USD_TO_BDT_RATE)
+                if val_r > 0:
+                    bdt_rate = val_r
+    except Exception:
+        pass
+    return ref_bonus, bdt_rate
+
+
+def _dispatch_referral_join_notification(
+    *,
+    referrer_id: int,
+    referred_telegram_id: int,
+    referred_username: str | None,
+    referred_full_name: str | None,
+    bonus_usd: float,
+    usd_to_bdt_rate: float,
+    total_referrals: int,
+    total_referral_earnings_usd: float,
+    new_balance_usd: float,
+) -> None:
+    """Fire the Bengali referrer Telegram notification asynchronously so /start never blocks or fails."""
+    def _send():
+        try:
+            notify_referral_joined(
+                referrer_id=referrer_id,
+                referred_telegram_id=referred_telegram_id,
+                referred_username=referred_username,
+                referred_full_name=referred_full_name,
+                bonus_usd=bonus_usd,
+                usd_to_bdt_rate=usd_to_bdt_rate,
+                total_referrals=total_referrals,
+                total_referral_earnings_usd=total_referral_earnings_usd,
+                new_balance_usd=new_balance_usd,
+            )
+        except Exception:
+            pass
+
+    try:
+        t = threading.Thread(target=_send, name=f"ref-notify-{referrer_id}", daemon=True)
+        t.start()
+    except Exception:
+        pass
+
+
 @router.post("/register-user", response_model=UserResponse)
 def register_user(user: UserRegister, db=Depends(get_core_db)):
-    """Register a new user or update username/full_name in a single atomic RETURNING query.
-    Safely attributes referral_by ONLY for brand-new users with a valid, non-banned referrer."""
+    """Register a new user or update username/full_name atomically.
+    For brand-new users joining via a valid referral link (/start ref_<id> or /start <id>):
+      - Prevents self-referral and duplicate referral credits on repeat /start.
+      - Immediately links referred_by, marks referral_rewarded=1 (no double-credit on later approval),
+        increments referrer's referral_count & qualified_referrals, credits ref_bonus to referrer's
+        main_balance and cumulative referral_earnings, invalidates both users' caches, and sends
+        an instant non-blocking Bengali Telegram notification to the referrer."""
     ensure_gmail_schema(db)
     now = datetime.now(timezone.utc).isoformat()
     full_name = (user.full_name or "").strip() or None
 
-    # Fast, isolated, new-user-only referral attribution (zero extra queries when referred_by is absent)
+    # Fast, atomic, brand-new-user-only referral attribution + instant bonus credit
     if user.referred_by is not None:
         try:
             candidate_ref = int(user.referred_by)
@@ -236,8 +316,8 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
             try:
                 inserted = db.execute(
                     """
-                    INSERT INTO users (telegram_id, username, full_name, referred_by, created_at)
-                    SELECT ?, ?, ?, r.telegram_id, ?
+                    INSERT INTO users (telegram_id, username, full_name, referred_by, referral_rewarded, created_at)
+                    SELECT ?, ?, ?, r.telegram_id, 1, ?
                     FROM users r
                     WHERE r.telegram_id = ? AND COALESCE(r.is_banned, 0) = 0
                     ON CONFLICT(telegram_id) DO NOTHING
@@ -248,13 +328,38 @@ def register_user(user: UserRegister, db=Depends(get_core_db)):
                     [user.telegram_id, user.username, full_name, now, candidate_ref],
                 ).fetchone()
                 if inserted is not None:
-                    db.execute(
-                        "UPDATE users SET referral_count = COALESCE(referral_count, 0) + 1 WHERE telegram_id = ?",
-                        [candidate_ref],
-                    )
+                    ref_bonus, bdt_rate = _get_referral_reward_config(db)
+                    ref_upd = db.execute(
+                        """
+                        UPDATE users
+                        SET referral_count = COALESCE(referral_count, 0) + 1,
+                            qualified_referrals = COALESCE(qualified_referrals, 0) + 1,
+                            main_balance = COALESCE(main_balance, 0) + ?,
+                            referral_earnings = COALESCE(referral_earnings, 0) + ?
+                        WHERE telegram_id = ? AND COALESCE(is_banned, 0) = 0
+                        RETURNING main_balance, referral_count, referral_earnings
+                        """,
+                        [ref_bonus, ref_bonus, candidate_ref],
+                    ).fetchone()
                     db.commit()
                     invalidate_user_cache(user.telegram_id)
                     invalidate_user_cache(candidate_ref)
+
+                    if ref_upd is not None:
+                        ref_new_bal = _safe_float(ref_upd[0], 0.0)
+                        ref_total_count = int(ref_upd[1] or 1)
+                        ref_total_earn = _safe_float(ref_upd[2], ref_bonus)
+                        _dispatch_referral_join_notification(
+                            referrer_id=candidate_ref,
+                            referred_telegram_id=user.telegram_id,
+                            referred_username=user.username,
+                            referred_full_name=full_name,
+                            bonus_usd=ref_bonus,
+                            usd_to_bdt_rate=bdt_rate,
+                            total_referrals=ref_total_count,
+                            total_referral_earnings_usd=ref_total_earn,
+                            new_balance_usd=ref_new_bal,
+                        )
                     return _user_row_to_response(inserted)
             except Exception:
                 try:

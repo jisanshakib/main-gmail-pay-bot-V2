@@ -17,11 +17,11 @@ from bot.i18n import cache_user_lang, get_user_lang
 
 logger = logging.getLogger(__name__)
 
-_REF_START_RE = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+ref_(\d+)\b", re.IGNORECASE)
+_REF_START_RE = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+(?:ref_)?(\d+)\b", re.IGNORECASE)
 
 
 def parse_referral_payload(text: str | None, self_telegram_id: int | None = None) -> int | None:
-    """Extract a valid referrer Telegram ID from `/start ref_<id>` deep-link payloads.
+    """Extract a valid referrer Telegram ID from `/start ref_<id>` or `/start <id>` deep-link payloads.
     Returns None for missing, malformed, non-positive, or self-referral payloads."""
     if not text:
         return None

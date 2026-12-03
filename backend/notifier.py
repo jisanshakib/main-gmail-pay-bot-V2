@@ -244,6 +244,67 @@ def notify_balance_adjusted(
     send_telegram_notification(telegram_id, "\n".join(lines))
 
 
+def _format_bdt_usd(amount_usd: float, usd_to_bdt_rate: float = 125.0) -> str:
+    rate = float(usd_to_bdt_rate) if usd_to_bdt_rate and usd_to_bdt_rate > 0 else 125.0
+    usd = float(amount_usd or 0.0)
+    bdt = usd * rate
+    return f"৳{bdt:,.2f} (${usd:.2f})"
+
+
+def _format_referred_user_label(
+    username: Optional[str],
+    full_name: Optional[str],
+    telegram_id: int,
+) -> str:
+    clean_uname = (username or "").strip().lstrip("@")
+    if clean_uname:
+        return f"@{_esc(clean_uname)}"
+    clean_name = (full_name or "").strip()
+    if clean_name:
+        return _esc(clean_name)
+    tid_str = str(int(telegram_id))
+    masked = f"***{tid_str[-4:]}" if len(tid_str) > 4 else tid_str
+    return f"ইউজার #{masked}"
+
+
+def notify_referral_joined(
+    referrer_id: int,
+    referred_telegram_id: int,
+    referred_username: Optional[str] = None,
+    referred_full_name: Optional[str] = None,
+    bonus_usd: float = 0.0,
+    usd_to_bdt_rate: float = 125.0,
+    total_referrals: Optional[int] = None,
+    total_referral_earnings_usd: Optional[float] = None,
+    new_balance_usd: Optional[float] = None,
+) -> bool:
+    """Send an instant Bengali Telegram notification to the referrer when a brand-new user joins via their link.
+    Always safe — catches any exception so blocked bots or network hiccups never affect /start registration."""
+    try:
+        who = _format_referred_user_label(referred_username, referred_full_name, referred_telegram_id)
+        bonus_str = _format_bdt_usd(bonus_usd, usd_to_bdt_rate)
+        lines = [
+            "🎉 <b>নতুন রেফারেল জয়েন হয়েছে!</b>\n",
+            f"👤 <b>নতুন ইউজার:</b> {who}",
+            f"🎁 <b>রেফার বোনাস যোগ হয়েছে:</b> <b>+{bonus_str}</b>",
+        ]
+        if total_referrals is not None:
+            lines.append(f"👥 <b>মোট রেফার:</b> {int(total_referrals)} জন")
+        if total_referral_earnings_usd is not None:
+            lines.append(
+                f"💸 <b>রেফার থেকে মোট আয়:</b> <b>{_format_bdt_usd(total_referral_earnings_usd, usd_to_bdt_rate)}</b>"
+            )
+        if new_balance_usd is not None:
+            lines.append(
+                f"💰 <b>বর্তমান ব্যালেন্স:</b> <b>{_format_bdt_usd(new_balance_usd, usd_to_bdt_rate)}</b>"
+            )
+        lines.append("\nআপনার রেফারেল লিংক আরও শেয়ার করুন এবং বেশি বেশি আয় করুন! 🚀")
+        return send_telegram_notification(referrer_id, "\n".join(lines))
+    except Exception as exc:
+        logger.warning("[NOTIFY] notify_referral_joined failed for referrer=%s: %s", referrer_id, exc)
+        return False
+
+
 def notify_referral_bonus(
     referrer_id: int,
     referred_telegram_id: int,
