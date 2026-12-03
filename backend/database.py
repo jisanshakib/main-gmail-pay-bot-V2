@@ -396,6 +396,11 @@ POSTGRES_SCHEMA = [
         updated_at      TEXT NOT NULL
     )
     """,
+]
+
+# Indexes are ALWAYS created AFTER table creation AND `_ensure_columns` migrations
+# so existing production PostgreSQL databases never fail with UndefinedColumn.
+SCHEMA_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_submissions_status_type ON submissions (status, submission_type)",
     "CREATE INDEX IF NOT EXISTS idx_submissions_tg_status ON submissions (telegram_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_submissions_tg_submitted_at ON submissions (telegram_id, submitted_at DESC)",
@@ -534,7 +539,7 @@ def _ensure_columns(db: DBConnection, table_name: str, columns: dict[str, str]) 
     """Idempotently add any missing columns to an existing table."""
     if db.is_postgres:
         for col_name, col_def in columns.items():
-            db.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+            db.execute(f"ALTER TABLE IF EXISTS {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
         return
 
     rows = db.execute(f"PRAGMA table_info({table_name})").fetchall() or []
@@ -545,15 +550,23 @@ def _ensure_columns(db: DBConnection, table_name: str, columns: dict[str, str]) 
 
 
 def ensure_gmail_schema(db: DBConnection, force: bool = False) -> None:
-    """Ensure all tables and migrated columns exist (cached after first verification)."""
+    """Ensure all tables, migrated columns, and indexes exist in safe order (cached after first verification).
+
+    Ordering guarantee for existing production PostgreSQL & SQLite databases:
+      1. CREATE TABLE IF NOT EXISTS ...
+      2. ALTER TABLE IF EXISTS ... ADD COLUMN IF NOT EXISTS ... (all migrated columns)
+      3. CREATE INDEX IF NOT EXISTS ... (only after every referenced column is guaranteed present)
+    """
     global _schema_ready
     if _schema_ready and not force:
         return
 
+    # Phase 1: Create any missing tables
     stmts = POSTGRES_SCHEMA if db.is_postgres else SQLITE_SCHEMA
     for stmt in stmts:
         db.execute(stmt)
 
+    # Phase 2: Idempotently add any missing columns on pre-existing tables BEFORE creating indexes
     _ensure_columns(db, "users", {
         "language": "TEXT",
         "full_name": "TEXT",
@@ -563,10 +576,6 @@ def ensure_gmail_schema(db: DBConnection, force: bool = False) -> None:
         "qualified_referrals": "INTEGER DEFAULT 0",
         "referral_earnings": "DOUBLE PRECISION DEFAULT 0.0" if db.is_postgres else "REAL DEFAULT 0.0",
     })
-    try:
-        db.execute("CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users (referred_by)")
-    except Exception:
-        pass
     _ensure_columns(db, "submissions", {
         "recovery_email": "TEXT",
         "exported": "INTEGER DEFAULT 0",
@@ -582,6 +591,10 @@ def ensure_gmail_schema(db: DBConnection, force: bool = False) -> None:
         "last_used_at": "TEXT",
         "created_at": "TEXT",
     })
+
+    # Phase 3: Create all indexes only after tables and migrated columns exist
+    for idx_stmt in SCHEMA_INDEXES:
+        db.execute(idx_stmt)
 
     # Normalize any NULL flags on migrated rows
     db.execute("UPDATE recovery_emails SET is_active = 1 WHERE is_active IS NULL")
