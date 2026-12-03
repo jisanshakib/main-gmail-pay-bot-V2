@@ -23,6 +23,8 @@ from .cache import (
 )
 from .database import _open_connection
 from .models import (
+    PasswordVaultCreate,
+    PasswordVaultUpdate,
     RecoverySessionRecordRequest,
     RecoveryVerifyCheckRequest,
     SubmissionCreate,
@@ -241,6 +243,57 @@ def direct_check_recovery_email_health(email_id: int, *, imap_factory=None) -> d
                 admin={"sub": "direct", "role": "owner"},
                 db=db,
                 imap_factory=imap_factory,
+            )
+        )
+    )
+
+
+def direct_list_password_vault(status: Optional[str] = None, search: Optional[str] = None) -> list[dict]:
+    rows = _run_with_db(
+        lambda db: admin_routes.list_password_vault(
+            status=status,
+            search=search,
+            admin={"sub": "direct", "role": "owner"},
+            db=db,
+        )
+    )
+    return [_to_dict(r) for r in (rows or [])]
+
+
+def direct_save_password_vault_entry(payload: dict, *, changed_by: str = "direct") -> dict:
+    body = PasswordVaultCreate(**payload)
+    return _to_dict(
+        _run_with_db(
+            lambda db: admin_routes.save_password_vault_entry(
+                body,
+                admin={"sub": changed_by, "role": "owner"},
+                db=db,
+            )
+        )
+    )
+
+
+def direct_update_password_vault_entry(entry_id: int, payload: dict, *, changed_by: str = "direct") -> dict:
+    body = PasswordVaultUpdate(**payload)
+    return _to_dict(
+        _run_with_db(
+            lambda db: admin_routes.update_password_vault_entry(
+                entry_id,
+                body,
+                admin={"sub": changed_by, "role": "owner"},
+                db=db,
+            )
+        )
+    )
+
+
+def direct_delete_password_vault_entry(entry_id: int) -> dict:
+    return _to_dict(
+        _run_with_db(
+            lambda db: admin_routes.delete_password_vault_entry(
+                entry_id,
+                admin={"sub": "direct", "role": "owner"},
+                db=db,
             )
         )
     )

@@ -218,6 +218,46 @@ class RecoveryEmailHealthResponse(BaseModel):
     checked_at: str
 
 
+# ── Reset / Password-Changed Vault ───────────────────────────────
+
+class PasswordVaultCreate(BaseModel):
+    submission_id: Optional[int] = None
+    submission_type: Optional[str] = "normal"
+    telegram_id: Optional[int] = None
+    username: Optional[str] = None
+    email: str
+    old_password: Optional[str] = None
+    new_password: str
+    recovery_email: Optional[str] = None
+    secret_key_2fa: Optional[str] = None
+    status: Optional[str] = "password_changed"
+    notes: Optional[str] = None
+
+
+class PasswordVaultUpdate(BaseModel):
+    new_password: Optional[str] = None
+    status: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class PasswordVaultResponse(BaseModel):
+    id: int
+    submission_id: Optional[int] = None
+    submission_type: str = "normal"
+    telegram_id: Optional[int] = None
+    username: Optional[str] = None
+    email: str
+    old_password: Optional[str] = None
+    new_password: str
+    recovery_email: Optional[str] = None
+    secret_key_2fa: Optional[str] = None
+    status: str = "password_changed"
+    notes: Optional[str] = None
+    changed_by: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 # ── Legacy Gmail Pool ────────────────────────────────────────────
 
 class GmailPoolEntry(BaseModel):

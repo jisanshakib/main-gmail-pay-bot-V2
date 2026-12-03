@@ -396,6 +396,25 @@ POSTGRES_SCHEMA = [
         updated_at      TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS password_vault (
+        id               SERIAL PRIMARY KEY,
+        submission_id    INTEGER,
+        submission_type  TEXT DEFAULT 'normal',
+        telegram_id      BIGINT,
+        username         TEXT,
+        email            TEXT NOT NULL,
+        old_password     TEXT,
+        new_password     TEXT NOT NULL,
+        recovery_email   TEXT,
+        secret_key_2fa   TEXT,
+        status           TEXT DEFAULT 'password_changed',
+        notes            TEXT,
+        changed_by       TEXT,
+        created_at       TEXT,
+        updated_at       TEXT
+    )
+    """,
 ]
 
 # Indexes are ALWAYS created AFTER table creation AND `_ensure_columns` migrations
@@ -409,6 +428,9 @@ SCHEMA_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_recovery_active_usage ON recovery_emails (is_active, usage_count)",
     "CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users (referred_by)",
     "CREATE INDEX IF NOT EXISTS idx_vrm_recovery_email ON verified_recovery_messages (LOWER(recovery_email))",
+    "CREATE INDEX IF NOT EXISTS idx_password_vault_email ON password_vault (LOWER(email))",
+    "CREATE INDEX IF NOT EXISTS idx_password_vault_submission ON password_vault (submission_id)",
+    "CREATE INDEX IF NOT EXISTS idx_password_vault_updated ON password_vault (updated_at DESC)",
 ]
 
 SQLITE_SCHEMA = [
@@ -516,6 +538,25 @@ SQLITE_SCHEMA = [
         updated_at      TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS password_vault (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        submission_id    INTEGER,
+        submission_type  TEXT DEFAULT 'normal',
+        telegram_id      INTEGER,
+        username         TEXT,
+        email            TEXT NOT NULL,
+        old_password     TEXT,
+        new_password     TEXT NOT NULL,
+        recovery_email   TEXT,
+        secret_key_2fa   TEXT,
+        status           TEXT DEFAULT 'password_changed',
+        notes            TEXT,
+        changed_by       TEXT,
+        created_at       TEXT DEFAULT (datetime('now')),
+        updated_at       TEXT DEFAULT (datetime('now'))
+    )
+    """,
 ]
 
 DEFAULT_SETTINGS = {
@@ -590,6 +631,20 @@ def ensure_gmail_schema(db: DBConnection, force: bool = False) -> None:
         "usage_count": "INTEGER DEFAULT 0",
         "last_used_at": "TEXT",
         "created_at": "TEXT",
+    })
+    _ensure_columns(db, "password_vault", {
+        "submission_id": "INTEGER",
+        "submission_type": "TEXT DEFAULT 'normal'",
+        "telegram_id": "BIGINT" if db.is_postgres else "INTEGER",
+        "username": "TEXT",
+        "old_password": "TEXT",
+        "recovery_email": "TEXT",
+        "secret_key_2fa": "TEXT",
+        "status": "TEXT DEFAULT 'password_changed'",
+        "notes": "TEXT",
+        "changed_by": "TEXT",
+        "created_at": "TEXT",
+        "updated_at": "TEXT",
     })
 
     # Phase 3: Create all indexes only after tables and migrated columns exist

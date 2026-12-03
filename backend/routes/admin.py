@@ -32,6 +32,9 @@ from ..models import (
     GmailPoolBulkUpload,
     GmailPoolResponse,
     MessageResponse,
+    PasswordVaultCreate,
+    PasswordVaultResponse,
+    PasswordVaultUpdate,
     RecoveryEmailAppPasswordUpdate,
     RecoveryEmailBulkUpload,
     RecoveryEmailHealthResponse,
@@ -1048,6 +1051,296 @@ def export_submissions(req: ExportRequest, admin: dict = Depends(get_current_adm
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
+
+
+# ── Reset / Password-Changed Vault ───────────────────────────────────────────
+
+_VALID_VAULT_STATUSES = {"password_changed", "reset_completed", "verified"}
+
+
+def _vault_row_to_response(r) -> PasswordVaultResponse:
+    return PasswordVaultResponse(
+        id=_safe_int(r[0]),
+        submission_id=_safe_int(r[1]) if r[1] is not None else None,
+        submission_type=_safe_str(r[2], "normal").lower() or "normal",
+        telegram_id=_safe_int(r[3]) if r[3] is not None else None,
+        username=_safe_opt_str(r[4]),
+        email=_safe_str(r[5]),
+        old_password=_safe_opt_str(r[6]),
+        new_password=_safe_str(r[7]),
+        recovery_email=_safe_opt_str(r[8]),
+        secret_key_2fa=_safe_opt_str(r[9]),
+        status=_safe_str(r[10], "password_changed"),
+        notes=_safe_opt_str(r[11]),
+        changed_by=_safe_opt_str(r[12]),
+        created_at=_safe_opt_str(r[13]),
+        updated_at=_safe_opt_str(r[14]),
+    )
+
+
+def _fetch_vault_entry(db, entry_id: int):
+    return db.execute(
+        """
+        SELECT pv.id, pv.submission_id, pv.submission_type, pv.telegram_id,
+               COALESCE(NULLIF(TRIM(pv.username), ''), u.username) AS resolved_username,
+               pv.email, pv.old_password, pv.new_password, pv.recovery_email,
+               pv.secret_key_2fa, pv.status, pv.notes, pv.changed_by,
+               pv.created_at, pv.updated_at
+        FROM password_vault pv
+        LEFT JOIN users u ON u.telegram_id = pv.telegram_id
+        WHERE pv.id = ?
+        """,
+        [entry_id],
+    ).fetchone()
+
+
+@router.get("/password-vault", response_model=list[PasswordVaultResponse])
+def list_password_vault(
+    status: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """List recorded reset / password-changed emails ordered by most recently updated."""
+    ensure_gmail_schema(db)
+    rows = db.execute(
+        """
+        SELECT pv.id, pv.submission_id, pv.submission_type, pv.telegram_id,
+               COALESCE(NULLIF(TRIM(pv.username), ''), u.username) AS resolved_username,
+               pv.email, pv.old_password, pv.new_password, pv.recovery_email,
+               pv.secret_key_2fa, pv.status, pv.notes, pv.changed_by,
+               pv.created_at, pv.updated_at
+        FROM password_vault pv
+        LEFT JOIN users u ON u.telegram_id = pv.telegram_id
+        ORDER BY COALESCE(pv.updated_at, pv.created_at, '') DESC, pv.id DESC
+        """
+    ).fetchall() or []
+
+    items = [_vault_row_to_response(r) for r in rows]
+    st_filter = (status or "").strip().lower()
+    if st_filter and st_filter != "all":
+        items = [it for it in items if (it.status or "").strip().lower() == st_filter]
+    q = (search or "").strip().lower()
+    if q:
+        items = [
+            it for it in items
+            if q in " ".join([
+                str(it.id),
+                str(it.submission_id or ""),
+                str(it.telegram_id or ""),
+                str(it.username or ""),
+                str(it.email or ""),
+                str(it.recovery_email or ""),
+                str(it.notes or ""),
+            ]).lower()
+        ]
+    return items
+
+
+@router.post("/password-vault", response_model=PasswordVaultResponse)
+def save_password_vault_entry(
+    body: PasswordVaultCreate,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """Record or update a reset / password-changed email in the vault.
+    Strictly vault-only: NEVER modifies submission approval status or user balances."""
+    ensure_gmail_schema(db)
+
+    email = (body.email or "").strip().lower()
+    new_password = (body.new_password or "").strip()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="A valid Gmail address is required.")
+    if not new_password or len(new_password) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+
+    sub_id = body.submission_id
+    sub_type = (body.submission_type or "normal").strip().lower()
+    if sub_type not in ("normal", "2fa"):
+        sub_type = "normal"
+    telegram_id = body.telegram_id
+    username = (body.username or "").strip().lstrip("@") or None
+    old_password = (body.old_password or "").strip() or None
+    recovery_email = (body.recovery_email or "").strip().lower() or None
+    secret_key_2fa = (body.secret_key_2fa or "").strip() or None
+
+    # Enrich metadata from submissions table (read-only) when submission_id is provided
+    if sub_id is not None:
+        sub_row = db.execute(
+            "SELECT telegram_id, submission_type, password, recovery_email, secret_key_2fa FROM submissions WHERE id = ?",
+            [sub_id],
+        ).fetchone()
+        if sub_row:
+            if telegram_id is None and sub_row[0] is not None:
+                telegram_id = _safe_int(sub_row[0])
+            if sub_row[1]:
+                sub_type = _safe_str(sub_row[1], sub_type).lower()
+            if not old_password and sub_row[2]:
+                old_password = _safe_opt_str(sub_row[2])
+            if not recovery_email and sub_row[3]:
+                recovery_email = _safe_opt_str(sub_row[3])
+            if not secret_key_2fa and sub_row[4]:
+                secret_key_2fa = _safe_opt_str(sub_row[4])
+
+    if not username and telegram_id is not None:
+        u_row = db.execute("SELECT username FROM users WHERE telegram_id = ?", [telegram_id]).fetchone()
+        if u_row and u_row[0]:
+            username = _safe_str(u_row[0]).strip().lstrip("@") or None
+
+    status_val = (body.status or "password_changed").strip().lower().replace(" ", "_")
+    if status_val not in _VALID_VAULT_STATUSES:
+        status_val = "password_changed"
+    notes = (body.notes or "").strip() or None
+    changed_by = str(admin.get("sub") or admin.get("username") or "admin").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Upsert by submission_id (if provided) or LOWER(email) so re-saving updates cleanly
+    existing = None
+    if sub_id is not None:
+        existing = db.execute(
+            "SELECT id FROM password_vault WHERE submission_id = ? ORDER BY id DESC LIMIT 1",
+            [sub_id],
+        ).fetchone()
+    if not existing:
+        existing = db.execute(
+            "SELECT id FROM password_vault WHERE LOWER(email) = LOWER(?) ORDER BY id DESC LIMIT 1",
+            [email],
+        ).fetchone()
+
+    if existing:
+        entry_id = _safe_int(existing[0])
+        db.execute(
+            """
+            UPDATE password_vault
+            SET submission_id = COALESCE(?, submission_id),
+                submission_type = COALESCE(?, submission_type),
+                telegram_id = COALESCE(?, telegram_id),
+                username = COALESCE(?, username),
+                email = ?,
+                old_password = COALESCE(?, old_password),
+                new_password = ?,
+                recovery_email = COALESCE(?, recovery_email),
+                secret_key_2fa = COALESCE(?, secret_key_2fa),
+                status = ?,
+                notes = ?,
+                changed_by = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            [
+                sub_id,
+                sub_type,
+                telegram_id,
+                username,
+                email,
+                old_password,
+                new_password,
+                recovery_email,
+                secret_key_2fa,
+                status_val,
+                notes,
+                changed_by,
+                now_iso,
+                entry_id,
+            ],
+        )
+        db.commit()
+    else:
+        db.execute(
+            """
+            INSERT INTO password_vault (
+                submission_id, submission_type, telegram_id, username, email,
+                old_password, new_password, recovery_email, secret_key_2fa,
+                status, notes, changed_by, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                sub_id,
+                sub_type,
+                telegram_id,
+                username,
+                email,
+                old_password,
+                new_password,
+                recovery_email,
+                secret_key_2fa,
+                status_val,
+                notes,
+                changed_by,
+                now_iso,
+                now_iso,
+            ],
+        )
+        db.commit()
+        created = db.execute(
+            "SELECT id FROM password_vault WHERE LOWER(email) = LOWER(?) ORDER BY id DESC LIMIT 1",
+            [email],
+        ).fetchone()
+        entry_id = _safe_int(created[0]) if created else 0
+
+    saved_row = _fetch_vault_entry(db, entry_id)
+    if not saved_row:
+        raise HTTPException(status_code=500, detail="Failed to save password vault entry.")
+    return _vault_row_to_response(saved_row)
+
+
+@router.patch("/password-vault/{entry_id}", response_model=PasswordVaultResponse)
+def update_password_vault_entry(
+    entry_id: int,
+    body: PasswordVaultUpdate,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """Update a recorded password vault entry's new password, status, or notes."""
+    ensure_gmail_schema(db)
+    existing = db.execute(
+        "SELECT id, new_password, status, notes FROM password_vault WHERE id = ?",
+        [entry_id],
+    ).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Password vault entry not found")
+
+    new_pw = _safe_str(existing[1])
+    if body.new_password is not None:
+        cleaned_pw = body.new_password.strip()
+        if len(cleaned_pw) < 6:
+            raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+        new_pw = cleaned_pw
+
+    status_val = _safe_str(existing[2], "password_changed")
+    if body.status is not None:
+        cand = body.status.strip().lower().replace(" ", "_")
+        if cand in _VALID_VAULT_STATUSES:
+            status_val = cand
+
+    notes_val = existing[3] if body.notes is None else (body.notes.strip() or None)
+    changed_by = str(admin.get("sub") or admin.get("username") or "admin").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    db.execute(
+        "UPDATE password_vault SET new_password = ?, status = ?, notes = ?, changed_by = ?, updated_at = ? WHERE id = ?",
+        [new_pw, status_val, notes_val, changed_by, now_iso, entry_id],
+    )
+    db.commit()
+    updated = _fetch_vault_entry(db, entry_id)
+    return _vault_row_to_response(updated)
+
+
+@router.delete("/password-vault/{entry_id}", response_model=MessageResponse)
+def delete_password_vault_entry(
+    entry_id: int,
+    admin: dict = Depends(get_current_admin),
+    db=Depends(get_gmail_db),
+):
+    """Delete a recorded reset / password-changed entry from the vault."""
+    ensure_gmail_schema(db)
+    row = db.execute("SELECT id, email FROM password_vault WHERE id = ?", [entry_id]).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Password vault entry not found")
+    db.execute("DELETE FROM password_vault WHERE id = ?", [entry_id])
+    db.commit()
+    return MessageResponse(message=f"Removed '{row[1]}' from Reset / Password Vault")
 
 
 # ── Dashboard Stats ──────────────────────────────────────────────────────────
